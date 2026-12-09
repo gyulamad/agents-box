@@ -20,21 +20,130 @@ check_installation() {
     [[ -f "$CONFIG_FILE" ]] || die "config.yaml is missing. Run: $0 install"
 }
 
-save_env_value() {
-    local name="$1"
-    local value="$2"
-    printf '%s=%q\n' "$name" "$value" >> "$ENV_FILE"
-}
-
 valid_model_id() {
     [[ "$1" =~ ^[a-zA-Z0-9._:/-]+$ ]]
+}
+
+PROVIDERS_FILE="$INSTALL_DIR/providers.list"
+PROVIDER_IDS=(groq gemini openrouter)
+
+provider_label() {
+    case "$1" in
+        groq) echo "Groq" ;;
+        gemini) echo "Google Gemini" ;;
+        openrouter) echo "OpenRouter" ;;
+    esac
+}
+
+provider_env() {
+    case "$1" in
+        groq) echo "GROQ_API_KEY" ;;
+        gemini) echo "GEMINI_API_KEY" ;;
+        openrouter) echo "OPENROUTER_API_KEY" ;;
+    esac
+}
+
+set_env_value() {
+    local tmp
+    tmp="$(mktemp)"
+    grep -v "^$1=" "$ENV_FILE" > "$tmp" || true
+    printf '%s=%q\n' "$1" "$2" >> "$tmp"
+    cat "$tmp" > "$ENV_FILE"
+    rm -f "$tmp"
+}
+
+unset_env_value() {
+    local tmp
+    tmp="$(mktemp)"
+    grep -v "^$1=" "$ENV_FILE" > "$tmp" || true
+    cat "$tmp" > "$ENV_FILE"
+    rm -f "$tmp"
+}
+
+get_env_value() {
+    ( set +u; set -a; source "$ENV_FILE"; printf '%s' "${!1:-}" )
+}
+
+mask_key() {
+    local k="$1"
+    if (( ${#k} <= 8 )); then
+        echo "****"
+    else
+        echo "${k:0:4}...${k: -4}"
+    fi
+}
+
+# Regenerate config.yaml from providers.list
+write_config() {
+    {
+        if [[ -s "$PROVIDERS_FILE" ]]; then
+            echo "model_list:"
+            local p m
+            while read -r p m; do
+                echo "  - model_name: free-smart"
+                echo "    litellm_params:"
+                echo "      model: $p/$m"
+                echo "      api_key: os.environ/$(provider_env "$p")"
+            done < "$PROVIDERS_FILE"
+        else
+            echo "model_list: []"
+        fi
+        echo
+        echo "general_settings:"
+        echo "  master_key: os.environ/LITELLM_MASTER_KEY"
+    } > "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+}
+
+# Print free/usable model IDs for a provider, one per line. Key is read from $API_KEY.
+fetch_models() {
+    python3 - "$1" <<'PY'
+import json, os, sys, urllib.request
+
+provider, key = sys.argv[1], os.environ["API_KEY"]
+
+def get(url, headers):
+    headers["User-Agent"] = "agents-box/1.0"
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
+        return json.load(r)
+
+try:
+    if provider == "groq":
+        # Every Groq model is available on the free tier (rate-limited); skip non-chat models.
+        d = get("https://api.groq.com/openai/v1/models", {"Authorization": "Bearer " + key})
+        skip = ("whisper", "tts", "guard", "orpheus")
+        ids = [m["id"] for m in d["data"]
+               if m.get("active", True) and not any(x in m["id"] for x in skip)]
+    elif provider == "gemini":
+        d = get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
+                {"x-goog-api-key": key})
+        ids = [m["name"].split("/", 1)[-1] for m in d.get("models", [])
+               if "generateContent" in m.get("supportedGenerationMethods", [])]
+    elif provider == "openrouter":
+        d = get("https://openrouter.ai/api/v1/models", {"Authorization": "Bearer " + key})
+        def free(m):
+            if m["id"].endswith(":free"):
+                return True
+            p = m.get("pricing", {})
+            try:
+                return float(p["prompt"]) == 0 and float(p["completion"]) == 0
+            except (KeyError, ValueError, TypeError):
+                return False
+        ids = [m["id"] for m in d["data"]
+               if free(m) and "text" in m.get("architecture", {}).get("output_modalities", ["text"])]
+    else:
+        sys.exit("Unknown provider")
+except Exception as e:
+    sys.exit("Request failed: %s" % e)
+
+for i in sorted(set(ids)):
+    print(i)
+PY
 }
 
 install_gateway() {
     echo "=== LiteLLM Gateway Installer ==="
     echo
-
-    mkdir -p "$INSTALL_DIR"
 
     if ! command -v python3 >/dev/null 2>&1; then
         die "Python 3 is required."
@@ -47,6 +156,8 @@ install_gateway() {
         exit 1
     fi
 
+    mkdir -p "$INSTALL_DIR"
+
     echo "Creating Python virtual environment..."
     python3 -m venv "$VENV_DIR"
 
@@ -54,119 +165,180 @@ install_gateway() {
     "$VENV_DIR/bin/python" -m pip install --upgrade pip
     "$VENV_DIR/bin/python" -m pip install --upgrade 'litellm[proxy]'
 
-    echo
-    echo "Enter the API keys for the providers you want to use."
-    echo "Leave a key empty to skip that provider."
-    echo
-
-    read -rsp "Groq API key: " GROQ_KEY
-    echo
-    read -rsp "OpenRouter API key: " OPENROUTER_KEY
-    echo
-    read -rsp "Google Gemini API key: " GEMINI_KEY
-    echo
-
-    if [[ -z "$GROQ_KEY" && -z "$OPENROUTER_KEY" && -z "$GEMINI_KEY" ]]; then
-        die "You must configure at least one provider."
+    if [[ ! -f "$ENV_FILE" ]]; then
+        echo "Generating LiteLLM master key..."
+        : > "$ENV_FILE"
+        chmod 600 "$ENV_FILE"
+        set_env_value "LITELLM_MASTER_KEY" "sk-$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
     fi
 
-    GROQ_MODEL=""
-    OPENROUTER_MODEL=""
-    GEMINI_MODEL=""
-
-    if [[ -n "$GROQ_KEY" ]]; then
-        read -rp "Groq model ID: " GROQ_MODEL
-        valid_model_id "$GROQ_MODEL" || die "Invalid Groq model ID."
-    fi
-
-    if [[ -n "$OPENROUTER_KEY" ]]; then
-        read -rp "OpenRouter model ID (use a model ending in :free for free models): " OPENROUTER_MODEL
-        valid_model_id "$OPENROUTER_MODEL" || die "Invalid OpenRouter model ID."
-    fi
-
-    if [[ -n "$GEMINI_KEY" ]]; then
-        read -rp "Gemini model ID: " GEMINI_MODEL
-        valid_model_id "$GEMINI_MODEL" || die "Invalid Gemini model ID."
-    fi
-
-    echo
-    echo "Generating LiteLLM master key..."
-
-    MASTER_KEY="sk-$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-
-    : > "$ENV_FILE"
-    chmod 600 "$ENV_FILE"
-
-    save_env_value "LITELLM_MASTER_KEY" "$MASTER_KEY"
-
-    if [[ -n "$GROQ_KEY" ]]; then
-        save_env_value "GROQ_API_KEY" "$GROQ_KEY"
-    fi
-
-    if [[ -n "$OPENROUTER_KEY" ]]; then
-        save_env_value "OPENROUTER_API_KEY" "$OPENROUTER_KEY"
-    fi
-
-    if [[ -n "$GEMINI_KEY" ]]; then
-        save_env_value "GEMINI_API_KEY" "$GEMINI_KEY"
-    fi
-
-    echo "Writing LiteLLM configuration..."
-
-    cat > "$CONFIG_FILE" <<'YAML'
-model_list:
-YAML
-
-    if [[ -n "$GROQ_KEY" ]]; then
-        cat >> "$CONFIG_FILE" <<YAML
-  - model_name: free-smart
-    litellm_params:
-      model: groq/$GROQ_MODEL
-      api_key: os.environ/GROQ_API_KEY
-YAML
-    fi
-
-    if [[ -n "$OPENROUTER_KEY" ]]; then
-        cat >> "$CONFIG_FILE" <<YAML
-  - model_name: free-smart
-    litellm_params:
-      model: openrouter/$OPENROUTER_MODEL
-      api_key: os.environ/OPENROUTER_API_KEY
-YAML
-    fi
-
-    if [[ -n "$GEMINI_KEY" ]]; then
-        cat >> "$CONFIG_FILE" <<YAML
-  - model_name: free-smart
-    litellm_params:
-      model: gemini/$GEMINI_MODEL
-      api_key: os.environ/GEMINI_API_KEY
-YAML
-    fi
-
-    cat >> "$CONFIG_FILE" <<'YAML'
-
-general_settings:
-  master_key: os.environ/LITELLM_MASTER_KEY
-YAML
-
-    chmod 600 "$ENV_FILE" "$CONFIG_FILE"
+    [[ -f "$PROVIDERS_FILE" ]] || : > "$PROVIDERS_FILE"
+    chmod 600 "$PROVIDERS_FILE"
+    write_config
 
     echo
     echo "Installation completed."
     echo "Install directory: $INSTALL_DIR"
     echo
     echo "Your master key is:"
-    echo "$MASTER_KEY"
+    echo "$(get_env_value LITELLM_MASTER_KEY)"
     echo
     echo "Keep this key private."
     echo
-    echo "Start the gateway with:"
-    echo "$0 start"
+    echo "Next, add a provider:   $0 config"
+    echo "Then start the gateway: $0 start"
+}
+
+list_apis() {
+    echo
+    if [[ ! -s "$PROVIDERS_FILE" ]]; then
+        echo "No APIs configured."
+        return
+    fi
+    local p m n=0
+    while read -r p m; do
+        n=$((n + 1))
+        echo "$n. $(provider_label "$p")"
+        echo "   Model:   $m"
+        echo "   API key: $(mask_key "$(get_env_value "$(provider_env "$p")")")"
+    done < "$PROVIDERS_FILE"
+}
+
+add_api() {
+    echo
+    echo "Select provider:"
+    local i
+    for i in "${!PROVIDER_IDS[@]}"; do
+        echo "$((i + 1)). $(provider_label "${PROVIDER_IDS[$i]}")"
+    done
+    echo "0. Cancel"
+
+    local choice
+    read -rp "> " choice
+    [[ "$choice" == "0" ]] && return
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#PROVIDER_IDS[@]} )); then
+        echo "Invalid choice."
+        return
+    fi
+    local provider="${PROVIDER_IDS[$((choice - 1))]}"
+
+    local key
+    read -rsp "$(provider_label "$provider") API key: " key
+    echo
+    [[ -n "$key" ]] || { echo "API key cannot be empty."; return; }
+
+    echo "Fetching available free models..."
+    local models_out
+    if ! models_out="$(API_KEY="$key" fetch_models "$provider")"; then
+        echo "Failed to fetch models (check the API key and network)."
+        return
+    fi
+    if [[ -z "$models_out" ]]; then
+        echo "No free models found."
+        return
+    fi
+    local models=()
+    mapfile -t models <<< "$models_out"
+
+    echo
+    for i in "${!models[@]}"; do
+        echo "$((i + 1)). ${models[$i]}"
+    done
+    echo "0. Cancel"
+
+    read -rp "Select model: " choice
+    [[ "$choice" == "0" ]] && return
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#models[@]} )); then
+        echo "Invalid choice."
+        return
+    fi
+    local model="${models[$((choice - 1))]}"
+    valid_model_id "$model" || { echo "Unsupported model ID: $model"; return; }
+
+    set_env_value "$(provider_env "$provider")" "$key"
+    local tmp
+    tmp="$(mktemp)"
+    grep -v "^$provider " "$PROVIDERS_FILE" > "$tmp" || true
+    echo "$provider $model" >> "$tmp"
+    cat "$tmp" > "$PROVIDERS_FILE"
+    rm -f "$tmp"
+    write_config
+
+    echo "Saved: $(provider_label "$provider") -> $model"
+}
+
+remove_api() {
+    if [[ ! -s "$PROVIDERS_FILE" ]]; then
+        echo
+        echo "No APIs configured."
+        return
+    fi
+
+    echo
+    echo "Select API to remove:"
+    local providers=() p m n=0
+    while read -r p m; do
+        providers+=("$p")
+        n=$((n + 1))
+        echo "$n. $(provider_label "$p") ($m)"
+    done < "$PROVIDERS_FILE"
+    echo "0. Cancel"
+
+    local choice
+    read -rp "> " choice
+    [[ "$choice" == "0" ]] && return
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > n )); then
+        echo "Invalid choice."
+        return
+    fi
+    local provider="${providers[$((choice - 1))]}"
+
+    local confirm
+    read -rp "Remove $(provider_label "$provider")? [y/N]: " confirm
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        echo "Cancelled."
+        return
+    fi
+
+    unset_env_value "$(provider_env "$provider")"
+    local tmp
+    tmp="$(mktemp)"
+    grep -v "^$provider " "$PROVIDERS_FILE" > "$tmp" || true
+    cat "$tmp" > "$PROVIDERS_FILE"
+    rm -f "$tmp"
+    write_config
+
+    echo "Removed $(provider_label "$provider")."
+}
+
+config_gateway() {
+    check_installation
+    [[ -f "$PROVIDERS_FILE" ]] || : > "$PROVIDERS_FILE"
+
+    local choice
+    while true; do
+        echo
+        echo "=== LiteLLM Gateway Configuration ==="
+        echo
+        echo "1. List APIs"
+        echo "2. Add API"
+        echo "3. Remove API"
+        echo "4. Exit"
+        read -rp "> " choice || return 0
+        case "$choice" in
+            1) list_apis ;;
+            2) add_api ;;
+            3) remove_api ;;
+            4) return 0 ;;
+            *) echo "Invalid choice." ;;
+        esac
+    done
 }
 
 start_gateway() {
     check_installation
+
+    [[ -s "$PROVIDERS_FILE" ]] || echo "Warning: no APIs configured. Run: $0 config"
 
     echo "Starting LiteLLM gateway..."
     cd "$INSTALL_DIR"
@@ -233,6 +405,9 @@ case "${1:-}" in
     install)
         install_gateway
         ;;
+    config)
+        config_gateway
+        ;;
     start)
         start_gateway
         ;;
@@ -243,7 +418,7 @@ case "${1:-}" in
         uninstall_gateway
         ;;
     *)
-        echo "Usage: $0 {install|start|status|uninstall}"
+        echo "Usage: $0 {install|config|start|status|uninstall}"
         exit 1
         ;;
 esac

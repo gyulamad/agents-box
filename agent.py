@@ -9,6 +9,7 @@ directories; only the shell tool's commands are executed as <user>.
   /etc/agents/<user>/context_limit           optional history size limit in characters
   /var/log/agents/<user>/log.jsonl           full conversation log
   /var/lib/agents/<user>/{result.md,results.log,done,runs,notes.md}
+  /var/lib/agents/<user>/{inbox/,replies/,chat.jsonl}  operator messages (sandbox.sh)
 """
 import json
 import os
@@ -39,6 +40,9 @@ KEEP_RESULTS = 3        # newest tool results that are trimmed last
 STUB_CHARS = 200        # what is left of a trimmed result
 NOTES_LIMIT = 4000
 REPEAT_LIMIT = 3
+REMIND_EVERY = 2        # steps between reminders about an unanswered message
+CHAT_RETRY = 60         # seconds to wait if a message could not be answered
+CHAT_HISTORY = 5        # past exchanges shown in the system prompt
 
 SYSTEM_SUFFIX = (
     "\n\n---\n"
@@ -78,7 +82,9 @@ SYSTEM_SUFFIX = (
     "Old tool results are trimmed from your history to save space; run the call again if "
     "you need one.\n"
     "Memory: you forget everything between runs. Use remember to save short facts that a "
-    "later run needs (progress, what failed, where things are); recall shows them."
+    "later run needs (progress, what failed, where things are); recall shows them.\n"
+    "The operator may send you messages. Answer them with the reply_message tool; "
+    "plain text is not delivered."
 )
 
 BROWSER_ACTIONS = ["open", "snapshot", "click", "fill", "type", "press", "get_text",
@@ -219,6 +225,13 @@ TOOLS = [
         "name": "recall",
         "description": "Show your saved notes.",
         "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {
+        "name": "reply_message",
+        "description": "Send your reply to the operator's waiting message(s). Only use it when "
+                       "a message is waiting.",
+        "parameters": {"type": "object",
+                       "properties": {"text": {"type": "string", "description": "your reply"}},
+                       "required": ["text"]}}},
     {"type": "function", "function": {
         "name": "finish",
         "description": "Call this when the task defined by your prompt is finished. Ends the run.",
@@ -764,8 +777,78 @@ def check_repeat(failures, name, args, result):
             "Change approach: check your assumptions, use different arguments or another tool.]")
 
 
-def run_once(run):
-    """One full run from the main prompt. Returns (status, summary)."""
+def pending():
+    """Ids of unanswered operator messages, oldest first."""
+    try:
+        return sorted(x for x in os.listdir(f"{STATE}/inbox") if not x.startswith("."))
+    except OSError:
+        return []
+
+
+def message_prompt(ids):
+    texts = "\n".join("- " + read(f"{STATE}/inbox/{i}").strip() for i in ids)
+    return (f"Message(s) from the operator, waiting for your answer:\n{texts}\n"
+            "Answer with the reply_message tool. If a message asks for work, do it first.")
+
+
+def chat_history():
+    out = []
+    for line in read(f"{STATE}/chat.jsonl").splitlines()[-CHAT_HISTORY:]:
+        e = json.loads(line)
+        out.append(f"Operator: {' / '.join(e['messages'])[:500]}\nYou: {e['reply'][:500]}")
+    return "\n".join(out)
+
+
+def send_reply(args, shown, run):
+    """Answer the messages the model has been shown; later ones stay queued."""
+    # Control characters are removed: the reply is printed on the host's terminal.
+    text = "".join(c for c in str(args.get("text", "")) if c in "\n\t" or c.isprintable()).strip()
+    if not text:
+        return "error: 'text' is required"
+    ids = [i for i in pending() if i in shown]
+    if not ids:
+        return "error: no message is waiting for a reply"
+    texts = [read(f"{STATE}/inbox/{i}").strip() for i in ids]
+    lines = read(f"{STATE}/chat.jsonl").splitlines()[-19:]
+    lines.append(json.dumps({"messages": texts, "reply": text}, ensure_ascii=False))
+    with open(f"{STATE}/chat.jsonl", "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.makedirs(f"{STATE}/replies", exist_ok=True)
+    for i in ids:
+        with open(f"{STATE}/replies/.{i}", "w") as f:
+            f.write(text + "\n")
+        os.replace(f"{STATE}/replies/.{i}", f"{STATE}/replies/{i}")
+        os.remove(f"{STATE}/inbox/{i}")
+    # Replies nobody collected (the sender gave up) do not pile up.
+    for old in sorted(os.listdir(f"{STATE}/replies"))[:-20]:
+        os.remove(f"{STATE}/replies/{old}")
+    log("reply", text, run)
+    return "ok: reply sent"
+
+
+def answer(run):
+    """A short session only for waiting messages. True if none are left."""
+    try:
+        run_once(run, chat=True)
+    except Exception as e:
+        log("error", f"could not answer message: {e}", run)
+    return not pending()
+
+
+def idle(seconds, run):
+    """Wait for the next run, answering messages that arrive meanwhile."""
+    end, retry = time.monotonic() + seconds, 0
+    while time.monotonic() < end:
+        if pending() and time.monotonic() >= retry and not answer(run):
+            retry = time.monotonic() + CHAT_RETRY
+        time.sleep(max(0, min(1, end - time.monotonic())))
+
+
+def run_once(run, chat=False):
+    """One full run from the main prompt. Returns (status, summary).
+
+    With chat=True the task is not started; the run ends once all messages are answered.
+    """
     prompt = read(f"{CONF}/prompt.txt").strip()
     if not prompt:
         raise RuntimeError("prompt is empty")
@@ -777,15 +860,35 @@ def run_once(run):
     notes = read_notes()
     if notes:
         system += "\n\nYour notes from earlier runs:\n" + notes
+    history = chat_history()
+    if history:
+        system += "\n\nRecent messages between you and the operator:\n" + history
+    if chat:
+        max_steps = max_steps or 40
+        start = ("Do not start the task above now. Only answer the operator's message(s), "
+                 "using tools if needed.")
+        last = read(f"{STATE}/result.md").strip()
+        if last:
+            start += f"\nResult of your last run:\n{last[:1500]}"
+    else:
+        start = "Start the task now. Call finish when done."
+    shown, since_reminder = set(), 0
     context_limit = conf_int("context_limit", DEFAULT_CONTEXT_LIMIT, 4000)
     failures = {}
     messages = [{"role": "system", "content": system},
-                {"role": "user", "content": "Start the task now. Call finish when done."}]
+                {"role": "user", "content": start}]
     log("system", system, run)
 
     step = 0
     while not max_steps or step < max_steps:
         step += 1
+        ids = pending()
+        since_reminder += 1
+        if ids and (set(ids) - shown or since_reminder >= REMIND_EVERY):
+            reminder = message_prompt(ids)
+            messages.append({"role": "user", "content": reminder})
+            log("message", reminder, run)
+            shown, since_reminder = set(ids), 0
         messages = trim_history(messages, context_limit)
         msg = llm(messages, run)
         content = msg.get("content") or ""
@@ -798,6 +901,9 @@ def run_once(run):
             log("assistant", content, run)
 
         if not calls:
+            if pending():
+                since_reminder = REMIND_EVERY   # remind about the message instead
+                continue
             nudge = "No tool call received. Continue with the shell tool, or call finish if the task is done."
             messages.append({"role": "user", "content": nudge})
             log("nudge", nudge, run)
@@ -809,11 +915,16 @@ def run_once(run):
                 args = json.loads(c["function"].get("arguments") or "{}")
             except ValueError:
                 args = {}
-            if name == "finish":
+            if name == "finish" and not pending():
                 summary = str(args.get("summary", "")).strip() or "(no summary)"
                 log("finish", summary, run)
                 return "finished", summary
-            if name == "shell":
+            if name == "finish":
+                result = "error: a message from the operator is waiting; call reply_message first"
+                log("nudge", result, run)
+            elif name == "reply_message":
+                result = send_reply(args, shown, run)
+            elif name == "shell":
                 cmd = str(args.get("cmd", ""))
                 log("tool_call", cmd, run)
                 result = run_shell(cmd, cmd_timeout)
@@ -867,6 +978,8 @@ def run_once(run):
             if checked != result:
                 log("nudge", checked[len(result):].strip(), run)
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": checked})
+        if chat and not pending():
+            return "replied", ""
 
     summary = f"(step limit of {max_steps} reached without finish)"
     log("info", summary, run)
@@ -885,11 +998,15 @@ def main():
     os.makedirs(LOGD, mode=0o700, exist_ok=True)
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     done = f"{STATE}/done"
+    run = int(read(f"{STATE}/runs", "0").strip() or 0)
     if os.path.exists(done):
-        log("info", "already finished (run once); nothing to do")
+        if not pending():
+            log("info", "already finished (run once); nothing to do")
+        while pending():
+            if not answer(run):
+                time.sleep(CHAT_RETRY)
         return 0
 
-    run = int(read(f"{STATE}/runs", "0").strip() or 0)
     while True:
         run += 1
         with open(f"{STATE}/runs", "w") as f:
@@ -909,9 +1026,12 @@ def main():
             with open(done, "w") as f:
                 f.write(now() + "\n")
             log("info", f"run {run} {status}; agent finished", run)
+            while pending():
+                if not answer(run):
+                    time.sleep(CHAT_RETRY)
             return 0
         log("info", f"run {run} {status}; next run in {wait}s", run)
-        time.sleep(wait)
+        idle(wait, run)
 
 
 if __name__ == "__main__":

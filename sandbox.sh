@@ -431,7 +431,7 @@ config_sandbox() {
 # Prompt, gateway key, logs and state are root-only, so the agent cannot
 # read or change them (unless it is given sudo).
 #   /etc/agents/<user>/{env,prompt.txt,loop}   /var/log/agents/<user>/log.jsonl
-#   /var/lib/agents/<user>/{result.md,results.log,done}
+#   /var/lib/agents/<user>/{result.md,results.log,done,inbox,replies}
 
 AGENT_UNIT="$(cat <<'EOF'
 [Unit]
@@ -755,7 +755,9 @@ agent_action() {
     active="$(sbx systemctl is-active "agent@$user" 2>/dev/null || true)"
     case "$action" in
         start)
-            if [[ "$active" == "active" ]] && ! sbx test -f "/run/agent-paused-$user"; then
+            # A finished agent can be active only to answer messages; start reruns it.
+            if [[ "$active" == "active" ]] && ! sbx test -f "/run/agent-paused-$user" \
+                    && ! sbx test -f "/var/lib/agents/$user/done"; then
                 echo "Agent '$user' is already running."
                 return 0
             fi
@@ -817,20 +819,91 @@ control_agent() {
     esac
 }
 
+# send_message <user> <text>: queue it, wait for the reply and print it.
+send_message() {
+    local user="$1" text="$2" id reply active i=0
+    (( ${#text} <= 4000 )) || { echo "Message too long (max 4000 characters)."; return 1; }
+    id="$(date +%s%N)-$$"
+    printf '%s\n' "$text" | sbx sh -c 'umask 077; d="/var/lib/agents/$1/inbox"
+        mkdir -p "$d" && cat > "$d/.$2" && mv "$d/.$2" "$d/$2"' _ "$user" "$id" \
+        || die "Could not queue the message."
+
+    active="$(sbx systemctl is-active "agent@$user" 2>/dev/null || true)"
+    if sbx test -f "/run/agent-paused-$user"; then
+        echo "Agent '$user' is paused. It will answer after: $0 agent resume $user"
+    elif [[ "$active" != "active" && "$active" != "activating" ]] \
+            && ! sbx test -f "/var/lib/agents/$user/done"; then
+        echo "Agent '$user' is stopped. It will answer after: $0 agent start $user"
+    fi
+    echo "Waiting for the reply (Ctrl-C to stop waiting)..."
+
+    trap 'echo; echo "Stopped waiting. The message stays queued; see: $0 logs $user"; exit 130' INT
+    until reply="$(sbx sh -c 'f="/var/lib/agents/$1/replies/$2"; [ -f "$f" ] && cat "$f" && rm -f "$f"' \
+            _ "$user" "$id")"; do
+        # Wake a finished agent. Only at first, so a later "agent stop" is respected.
+        if (( i++ < 5 )) && sbx test -f "/var/lib/agents/$user/done"; then
+            sbx systemctl start "agent@$user" || die "Could not start agent@$user."
+        fi
+        sleep 1
+    done
+    trap - INT
+    printf '\n%s: %s\n' "$user" "$(printf '%s' "$reply" | tr -d '\000-\010\013-\037\177')"
+}
+
+# message_agent <user> <text> <chat: 0|1>
+message_agent() {
+    local user="$1" text="$2" chat="$3"
+    valid_user_name "$user" || die "Invalid username '$user'."
+    agent_exists "$user" || die "'$user' is not an agent."
+    # A finished agent is woken with the installed agent.py, so keep that current.
+    "${LXC[@]}" file push "$SCRIPT_DIR/agent.py" "$NAME/opt/agent/agent.py" \
+        --create-dirs --uid 0 --gid 0 --mode 0755 >/dev/null || die "Could not update agent.py."
+    if (( chat )); then
+        echo "Chat with '$user'. Type /exit or press Ctrl-C to quit."
+    fi
+    while true; do
+        if [[ -z "${text//[[:space:]]/}" ]]; then
+            echo
+            read -erp "you> " text || { echo; return 0; }
+            [[ -n "${text//[[:space:]]/}" ]] || continue
+        fi
+        [[ "$text" == "/exit" ]] && return 0
+        send_message "$user" "$text" || return 1
+        (( chat )) || return 0
+        text=""
+    done
+}
+
 # CLI: ./sandbox.sh agent {start|stop|pause|resume} [user]
+#      ./sandbox.sh agent [user] message [text] [--chat]
 agent_cmd() {
     check_installation
     container_running || die "Sandbox '$NAME' is not running. Run: $0 start"
-    local action="${1:-}" user="${2:-}"
+    local args=() a chat=0
+    for a in "$@"; do
+        if [[ "$a" == "--chat" ]]; then chat=1; else args+=("$a"); fi
+    done
+    set -- "${args[@]}"
+    local action="${1:-}" user="${2:-}" text=""
+    local usage="Usage: $0 agent {start|stop|pause|resume} [user]
+       $0 agent [user] message [text] [--chat]"
     case "$action" in
         start | stop | pause | resume) ;;
-        *) die "Usage: $0 agent {start|stop|pause|resume} [user]" ;;
+        message) user="" text="${2:-}"; (( $# <= 2 )) || die "$usage" ;;
+        *)
+            [[ "${2:-}" == "message" ]] && (( $# <= 3 )) || die "$usage"
+            user="$1" action="message" text="${3:-}"
+            ;;
     esac
     if [[ -z "$user" ]]; then
         pick_user || return 0
         user="$PICKED"
     fi
-    agent_action "$action" "$user"
+    if [[ "$action" == "message" ]]; then
+        message_agent "$user" "$text" "$chat"
+    else
+        agent_action "$action" "$user"
+    fi
 }
 
 monitor_agent() {
@@ -1019,6 +1092,9 @@ Usage: $0 {install|config|start|stop|status|shell|logs|agent|forward|unforward|u
   shell            Open a root shell inside the sandbox (no SSH needed)
   agent <action> [user]
                    action = start|stop|pause|resume one agent (no user = pick from a list)
+  agent [user] message [text] [--chat]
+                   Send a message to an agent and wait for its reply (no text = type it;
+                   --chat = keep talking until /exit or Ctrl-C)
   forward [port]   Make the host's 127.0.0.1:<port> reachable inside the sandbox (no port = list)
   unforward <port> Remove a forwarded port
   logs [user]      Live-monitor an agent's conversation (name = the user, not the sandbox)
@@ -1050,7 +1126,7 @@ case "$cmd" in
         ;;
     agent)
         resolve_name ""
-        agent_cmd "${2:-}" "${3:-}"
+        agent_cmd "${@:2}"
         ;;
     forward)
         resolve_name ""

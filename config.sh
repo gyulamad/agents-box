@@ -12,7 +12,7 @@ while true; do
     read -rp "> " choice || exit 0
     case "$choice" in
         1) ./litellm-gateway.sh config || true ;;
-        2) echo "The search gateway has no settings."; ./searxng-gateway.sh status || true ;;
+        2) ./searxng-gateway.sh config || true ;;
         3) ./sandbox.sh config || true ;;
         4) exit 0 ;;
         *) echo "Invalid choice." ;;

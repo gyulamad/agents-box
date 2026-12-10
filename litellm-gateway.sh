@@ -321,6 +321,33 @@ remove_api() {
     echo "Removed $(provider_label "$provider")."
 }
 
+# ---------------------------------------------------------------- autostart
+# Autostart on host boot = a user crontab "@reboot <this script> start" entry.
+AUTOSTART_TAG="# litellm-gateway-autostart"
+
+autostart_state() {
+    if crontab -l 2>/dev/null | grep -qF "$AUTOSTART_TAG"; then echo on; else echo off; fi
+}
+
+autostart_off() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    local rest
+    rest="$(crontab -l 2>/dev/null | grep -vF "$AUTOSTART_TAG" || true)"
+    if [[ -n "$rest" ]]; then printf '%s\n' "$rest" | crontab -; else crontab -r 2>/dev/null || true; fi
+}
+
+toggle_autostart() {
+    command -v crontab >/dev/null 2>&1 || { echo "crontab not found (install cron)." >&2; return 0; }
+    if [[ "$(autostart_state)" == on ]]; then
+        autostart_off
+    else
+        local cur
+        cur="$(crontab -l 2>/dev/null || true)"
+        { [[ -z "$cur" ]] || printf '%s\n' "$cur"; echo "@reboot $(readlink -f "$0") start $AUTOSTART_TAG"; } | crontab -
+    fi
+    echo "Autostart on host boot: $(autostart_state)"
+}
+
 config_gateway() {
     check_installation
     [[ -f "$PROVIDERS_FILE" ]] || : > "$PROVIDERS_FILE"
@@ -333,13 +360,15 @@ config_gateway() {
         echo "1. List APIs"
         echo "2. Add API"
         echo "3. Remove API"
-        echo "4. Exit"
+        echo "4. Autostart on host boot (now: $(autostart_state))"
+        echo "5. Exit"
         read -rp "> " choice || return 0
         case "$choice" in
             1) list_apis ;;
             2) add_api ;;
             3) remove_api ;;
-            4) return 0 ;;
+            4) toggle_autostart ;;
+            5) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done
@@ -476,6 +505,7 @@ uninstall_gateway() {
     fi
 
     stop_gateway
+    autostart_off
     rm -rf -- "$INSTALL_DIR"
 
     echo

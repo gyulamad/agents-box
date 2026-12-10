@@ -2,7 +2,7 @@
 #
 # searxng-gateway.sh - local SearXNG search engine (host side, localhost only)
 #
-# Usage: ./searxng-gateway.sh {install|start|run|stop|status|uninstall}
+# Usage: ./searxng-gateway.sh {install|config|start|run|stop|status|uninstall}
 #
 # The web UI is at http://127.0.0.1:8888 ; JSON is enabled for scripts and
 # agents (http://127.0.0.1:8888/search?q=...&format=json). sandbox.sh forwards
@@ -213,6 +213,7 @@ uninstall_gateway() {
     fi
 
     stop_gateway
+    autostart_off
     rm -rf -- "$INSTALL_DIR"
 
     echo
@@ -221,9 +222,57 @@ uninstall_gateway() {
     echo "$0 install"
 }
 
+# ---------------------------------------------------------------- autostart
+# Autostart on host boot = a user crontab "@reboot <this script> start" entry.
+AUTOSTART_TAG="# searxng-gateway-autostart"
+
+autostart_state() {
+    if crontab -l 2>/dev/null | grep -qF "$AUTOSTART_TAG"; then echo on; else echo off; fi
+}
+
+autostart_off() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    local rest
+    rest="$(crontab -l 2>/dev/null | grep -vF "$AUTOSTART_TAG" || true)"
+    if [[ -n "$rest" ]]; then printf '%s\n' "$rest" | crontab -; else crontab -r 2>/dev/null || true; fi
+}
+
+toggle_autostart() {
+    command -v crontab >/dev/null 2>&1 || { echo "crontab not found (install cron)." >&2; return 0; }
+    if [[ "$(autostart_state)" == on ]]; then
+        autostart_off
+    else
+        local cur
+        cur="$(crontab -l 2>/dev/null || true)"
+        { [[ -z "$cur" ]] || printf '%s\n' "$cur"; echo "@reboot $(readlink -f "$0") start $AUTOSTART_TAG"; } | crontab -
+    fi
+    echo "Autostart on host boot: $(autostart_state)"
+}
+
+config_gateway() {
+    check_installation
+    local choice
+    while true; do
+        echo
+        echo "=== SearXNG Configuration ==="
+        echo
+        echo "1. Autostart on host boot (now: $(autostart_state))"
+        echo "2. Exit"
+        read -rp "> " choice || return 0
+        case "$choice" in
+            1) toggle_autostart ;;
+            2) return 0 ;;
+            *) echo "Invalid choice." ;;
+        esac
+    done
+}
+
 case "${1:-}" in
     install)
         install_gateway
+        ;;
+    config)
+        config_gateway
         ;;
     start)
         start_gateway
@@ -241,7 +290,7 @@ case "${1:-}" in
         uninstall_gateway
         ;;
     *)
-        echo "Usage: $0 {install|start|run|stop|status|uninstall}"
+        echo "Usage: $0 {install|config|start|run|stop|status|uninstall}"
         exit 1
         ;;
 esac

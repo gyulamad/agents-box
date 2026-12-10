@@ -47,7 +47,7 @@ SYSTEM_SUFFIX = (
     "`tail ~/task.log` or `pgrep -af CMD` (a `sleep N` between checks must stay "
     "under {timeout}s). Background tasks stop when you stop. "
     "Step limit per run: {steps}.\n"
-    "Prefer the search and browser tools over curl/agent-browser in the shell: "
+    "Prefer the search and agent_browser tools over curl/agent-browser in the shell: "
     "they take plain arguments, so no quoting is needed.\n"
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
@@ -74,13 +74,14 @@ TOOLS = [
                        "properties": {"query": {"type": "string", "description": "plain search text"}},
                        "required": ["query"]}}},
     {"type": "function", "function": {
-        "name": "browser",
+        "name": "agent_browser",
         "description": "Drive a headless browser (agent-browser). Typical flow: open a URL, "
                        "snapshot (lists elements as @refs), then click/fill using a @ref, "
                        "get_text to read, close when done.",
         "parameters": {"type": "object",
                        "properties": {
                            "action": {"type": "string", "enum": BROWSER_ACTIONS},
+                           "url": {"type": "string", "description": "open: URL to load"},
                            "target": {"type": "string",
                                       "description": "open: URL; click/fill/type/get_text: @ref "
                                                      "(get_text: optional); press: key name; "
@@ -221,7 +222,9 @@ def run_search(query, timeout=30, limit=8):
 
 def run_browser(args, timeout):
     action = str(args.get("action", ""))
-    target = str(args.get("target", "") or "")
+    action = {"goto": "open", "navigate": "open", "visit": "open", "text": "get_text",
+              "read": "get_text"}.get(action, action)
+    target = str(args.get("target") or args.get("url") or "")
     value = str(args.get("value", "") or "")
     if action not in BROWSER_ACTIONS:
         return f"error: unknown action '{action}'; use one of {', '.join(BROWSER_ACTIONS)}"
@@ -290,7 +293,7 @@ def run_once(run):
                 log("tool_call", f"search: {query}", run)
                 result = run_search(query)
                 log("tool_result", result, run)
-            elif name == "browser":
+            elif name in ("agent_browser", "agent-browser", "browser"):
                 log("tool_call", "browser: " + json.dumps(args, ensure_ascii=False), run)
                 result = run_browser(args, cmd_timeout)
                 log("tool_result", result, run)

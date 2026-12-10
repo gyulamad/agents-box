@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""agent.py - runs one agent inside the sandbox.  Usage: agent.py <user>
+
+Runs as root. The prompt, gateway key, logs and state live in root-only
+directories; only the shell tool's commands are executed as <user>.
+
+  /etc/agents/<user>/{env,prompt.txt,loop}   config (loop = seconds, 0 = run once)
+  /var/log/agents/<user>/log.jsonl           full conversation log
+  /var/lib/agents/<user>/{result.md,results.log,done,runs}
+"""
+import json
+import os
+import pwd
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+USER = sys.argv[1]
+CONF = f"/etc/agents/{USER}"
+LOGD = f"/var/log/agents/{USER}"
+STATE = f"/var/lib/agents/{USER}"
+
+GATEWAY_URL = os.environ["GATEWAY_URL"].rstrip("/")
+MODEL = os.environ["MODEL"]
+API_KEY = os.environ["API_KEY"]
+MAX_STEPS = int(os.environ.get("MAX_STEPS", "40"))
+CMD_TIMEOUT = int(os.environ.get("CMD_TIMEOUT", "120"))
+OUT_LIMIT = 4000
+
+SYSTEM_SUFFIX = (
+    "\n\n---\n"
+    "You are an autonomous agent running as Linux user '{user}' in a sandbox. "
+    "Your home directory is {home}; work there. Use the shell tool to act "
+    "(commands are non-interactive and time out after {timeout}s). "
+    "When the task above is complete, call the finish tool with a summary of "
+    "the results. Never stop without calling finish."
+)
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "shell",
+        "description": "Run a bash command in your home directory. Returns the exit code and output.",
+        "parameters": {"type": "object",
+                       "properties": {"cmd": {"type": "string", "description": "bash command"}},
+                       "required": ["cmd"]}}},
+    {"type": "function", "function": {
+        "name": "finish",
+        "description": "Call this when the task defined by your prompt is finished. Ends the run.",
+        "parameters": {"type": "object",
+                       "properties": {"summary": {"type": "string", "description": "results of the task"}},
+                       "required": ["summary"]}}},
+]
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def log(event, content, run=None):
+    rec = {"ts": now(), "run": run, "event": event, "content": content}
+    with open(f"{LOGD}/log.jsonl", "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def loop_seconds():
+    try:
+        return max(0, int(read(f"{CONF}/loop", "0").strip() or 0))
+    except ValueError:
+        return 0
+
+
+def llm(messages, run):
+    body = json.dumps({"model": MODEL, "messages": messages,
+                       "tools": TOOLS, "tool_choice": "auto"}).encode()
+    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + API_KEY}
+    for attempt in range(5):
+        try:
+            req = urllib.request.Request(GATEWAY_URL + "/v1/chat/completions", body, headers)
+            with urllib.request.urlopen(req, timeout=300) as r:
+                return json.load(r)["choices"][0]["message"]
+        except Exception as e:  # network, HTTP error, bad JSON
+            detail = ""
+            if isinstance(e, urllib.error.HTTPError):
+                detail = e.read()[:500].decode(errors="replace")
+            log("error", f"gateway request failed (attempt {attempt + 1}/5): {e} {detail}", run)
+            time.sleep(min(60, 5 * 2 ** attempt))
+    raise RuntimeError("gateway unavailable")
+
+
+def run_shell(cmd):
+    pw = pwd.getpwnam(USER)
+    groups = os.getgrouplist(USER, pw.pw_gid)
+
+    def demote():
+        os.setgroups(groups)
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+
+    env = {"HOME": pw.pw_dir, "USER": USER, "LOGNAME": USER, "SHELL": "/bin/bash",
+           "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"}
+    p = subprocess.Popen(["bash", "-c", cmd], cwd=pw.pw_dir, env=env, preexec_fn=demote,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        out, _ = p.communicate(timeout=CMD_TIMEOUT)
+        note = ""
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        out, _ = p.communicate()
+        note = f"\n[killed: timeout after {CMD_TIMEOUT}s]"
+    text = out.decode(errors="replace")
+    if len(text) > OUT_LIMIT:
+        text = text[:OUT_LIMIT] + f"\n[truncated {len(text) - OUT_LIMIT} chars]"
+    return f"exit code: {p.returncode}\n{text}{note}"
+
+
+def run_once(run):
+    """One full run from the main prompt. Returns (status, summary)."""
+    prompt = read(f"{CONF}/prompt.txt").strip()
+    if not prompt:
+        raise RuntimeError("prompt is empty")
+    home = pwd.getpwnam(USER).pw_dir
+    system = prompt + SYSTEM_SUFFIX.format(user=USER, home=home, timeout=CMD_TIMEOUT)
+    messages = [{"role": "system", "content": system},
+                {"role": "user", "content": "Start the task now. Call finish when done."}]
+    log("system", system, run)
+
+    for _ in range(MAX_STEPS):
+        msg = llm(messages, run)
+        content = msg.get("content") or ""
+        calls = msg.get("tool_calls") or []
+        entry = {"role": "assistant", "content": content or None}
+        if calls:
+            entry["tool_calls"] = calls
+        messages.append(entry)
+        if content:
+            log("assistant", content, run)
+
+        if not calls:
+            nudge = "No tool call received. Continue with the shell tool, or call finish if the task is done."
+            messages.append({"role": "user", "content": nudge})
+            log("nudge", nudge, run)
+            continue
+
+        for c in calls:
+            name = c["function"]["name"]
+            try:
+                args = json.loads(c["function"].get("arguments") or "{}")
+            except ValueError:
+                args = {}
+            if name == "finish":
+                summary = str(args.get("summary", "")).strip() or "(no summary)"
+                log("finish", summary, run)
+                return "finished", summary
+            if name == "shell":
+                cmd = str(args.get("cmd", ""))
+                log("tool_call", cmd, run)
+                result = run_shell(cmd)
+                log("tool_result", result, run)
+            else:
+                result = f"unknown tool: {name}"
+                log("error", result, run)
+            messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+
+    summary = f"(step limit of {MAX_STEPS} reached without finish)"
+    log("info", summary, run)
+    return "max_steps", summary
+
+
+def save_result(run, status, summary):
+    with open(f"{STATE}/result.md", "w") as f:
+        f.write(summary + "\n")
+    with open(f"{STATE}/results.log", "a") as f:
+        f.write(f"=== run {run} | {now()} | {status} ===\n{summary}\n\n")
+
+
+def main():
+    os.umask(0o077)
+    os.makedirs(LOGD, mode=0o700, exist_ok=True)
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    done = f"{STATE}/done"
+    if os.path.exists(done):
+        log("info", "already finished (run once); nothing to do")
+        return 0
+
+    run = int(read(f"{STATE}/runs", "0").strip() or 0)
+    while True:
+        run += 1
+        with open(f"{STATE}/runs", "w") as f:
+            f.write(str(run))
+        log("info", f"run {run} started", run)
+        try:
+            status, summary = run_once(run)
+            save_result(run, status, summary)
+        except Exception as e:
+            status = "error"
+            log("error", f"run failed: {e}", run)
+
+        wait = loop_seconds()
+        if wait <= 0:
+            if status == "error":
+                return 1  # systemd restarts us
+            with open(done, "w") as f:
+                f.write(now() + "\n")
+            log("info", f"run {run} {status}; agent finished", run)
+            return 0
+        log("info", f"run {run} {status}; next run in {wait}s", run)
+        time.sleep(wait)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,7 +2,7 @@
 #
 # sandbox.sh - LXD/LXC sandbox manager (Ubuntu / Lubuntu)
 #
-# Usage: ./sandbox.sh {install|config|start|stop|status|shell|uninstall} [name]
+# Usage: ./sandbox.sh {install|config|start|stop|status|shell|logs|uninstall} [name]
 #
 set -Eeuo pipefail
 
@@ -11,6 +11,10 @@ IMAGE="ubuntu:24.04"
 STATE_DIR="$HOME/.sandbox-box"
 NAME_FILE="$STATE_DIR/name"
 SSHD_DROPIN="/etc/ssh/sshd_config.d/50-sandbox.conf"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+GATEWAY_ENV="$HOME/litellm-gateway/.env"
+GATEWAY_PORT="4000"
+AGENT_MODEL="free-smart"
 
 export PATH="$PATH:/snap/bin"
 
@@ -217,6 +221,9 @@ install_sandbox() {
         install_pubkey ubuntu "$key"
     fi
 
+    echo "Installing agent runtime..."
+    setup_agent_runtime
+
     if ! "${LXC[@]}" info "$NAME" 2>/dev/null | grep -qE '^\s+clean\b'; then
         echo "Creating 'clean' snapshot..."
         "${LXC[@]}" snapshot "$NAME" clean || true
@@ -256,9 +263,9 @@ list_users() {
     for u in "${users[@]}"; do
         n=$((n + 1))
         if is_sudo_user "$u"; then
-            echo "$n. $u (sudo)"
+            echo "$n. $u (sudo)$(agent_info "$u")"
         else
-            echo "$n. $u"
+            echo "$n. $u$(agent_info "$u")"
         fi
     done
 }
@@ -286,6 +293,16 @@ add_user() {
     local want_sudo=""
     read -rp "Give '$user' sudo rights? [y/N]: " want_sudo || true
 
+    local want_agent=""
+    read -rp "Run '$user' as an agent? [y/N]: " want_agent || true
+    if [[ "$want_agent" =~ ^[Yy]$ ]]; then
+        if [[ "$want_sudo" =~ ^[Yy]$ ]]; then
+            echo "Warning: with sudo the agent can read its prompt, logs and gateway key."
+        fi
+        read_prompt || return 0
+        read_loop || return 0
+    fi
+
     local key="" want_key=""
     if key="$(find_pubkey)"; then
         read -rp "Install your public key ($key) for '$user'? [Y/n]: " want_key || true
@@ -304,6 +321,10 @@ add_user() {
     fi
 
     echo "User '$user' created."
+    if [[ "$want_agent" =~ ^[Yy]$ ]]; then
+        agent_setup "$user" "$PROMPT_TEXT" "$LOOP_SECONDS"
+        echo "Agent started. Monitor it with: $0 logs $user"
+    fi
     local ip
     ip="$(container_ip)"
     [[ -z "$ip" ]] || echo "Connect with: ssh $user@$ip"
@@ -341,6 +362,10 @@ remove_user() {
         return
     fi
 
+    if agent_exists "$user"; then
+        sbx systemctl disable --now "agent@$user" >/dev/null 2>&1 || true
+        sbx rm -rf "/etc/agents/$user" "/var/log/agents/$user" "/var/lib/agents/$user"
+    fi
     sbx pkill -KILL -u "$user" >/dev/null 2>&1 || true
     sbx userdel -r "$user" 2>/dev/null || sbx userdel -r -f "$user"
     echo "Removed '$user'."
@@ -358,17 +383,224 @@ config_sandbox() {
         echo "1. List users"
         echo "2. Add user"
         echo "3. Remove user"
-        echo "4. Exit"
+        echo "4. Set agent prompt (starts the agent)"
+        echo "5. Set agent loop mode"
+        echo "6. Monitor agent"
+        echo "7. Exit"
         read -rp "> " choice || return 0
 
         case "$choice" in
             1) list_users ;;
             2) add_user ;;
             3) remove_user ;;
-            4) return 0 ;;
+            4) set_agent_prompt ;;
+            5) set_agent_loop ;;
+            6) pick_user && monitor_agent "$PICKED" || true ;;
+            7) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done
+}
+
+# ---------------------------------------------------------------- agents
+#
+# Each agent is a sandbox user. Its loop (agent.py) runs as root under
+# systemd (agent@<user>); only the commands it executes run as the user.
+# Prompt, gateway key, logs and state are root-only, so the agent cannot
+# read or change them (unless it is given sudo).
+#   /etc/agents/<user>/{env,prompt.txt,loop}   /var/log/agents/<user>/log.jsonl
+#   /var/lib/agents/<user>/{result.md,results.log,done}
+
+AGENT_UNIT="$(cat <<'EOF'
+[Unit]
+Description=Agent %i
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/agent/agent.py %i
+EnvironmentFile=/etc/agents/%i/env
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+)"
+
+LOG_FORMATTER="$(cat <<'EOF'
+import sys, json
+for line in sys.stdin:
+    try:
+        e = json.loads(line)
+    except ValueError:
+        print(line.rstrip(), flush=True)
+        continue
+    print("%s [run %s] %-11s %s" % (str(e.get("ts", ""))[11:19], e.get("run", "-"),
+          e.get("event", ""), str(e.get("content", "")).rstrip()), flush=True)
+EOF
+)"
+
+# Gateway proxy + agent.py + systemd unit (idempotent).
+setup_agent_runtime() {
+    [[ -f "$SCRIPT_DIR/agent.py" ]] || die "agent.py not found next to $0"
+    # Container's 127.0.0.1:PORT -> host's 127.0.0.1:PORT (gateway stays bound to localhost).
+    if ! "${LXC[@]}" config device show "$NAME" | grep -q '^gateway:'; then
+        "${LXC[@]}" config device add "$NAME" gateway proxy bind=instance \
+            listen="tcp:127.0.0.1:$GATEWAY_PORT" connect="tcp:127.0.0.1:$GATEWAY_PORT"
+    fi
+    "${LXC[@]}" file push "$SCRIPT_DIR/agent.py" "$NAME/opt/agent/agent.py" \
+        --create-dirs --uid 0 --gid 0 --mode 0755
+    sbx sh -c 'cat > /etc/systemd/system/agent@.service' <<< "$AGENT_UNIT"
+    sbx systemctl daemon-reload
+    sbx install -d -m 700 /etc/agents /var/log/agents /var/lib/agents
+}
+
+agent_exists() {
+    sbx test -d "/etc/agents/$1" 2>/dev/null
+}
+
+# agent_write <user> <file>   (content on stdin, root-only)
+agent_write() {
+    sbx sh -c "umask 077; cat > '/etc/agents/$1/$2'"
+}
+
+gateway_key() {
+    [[ -f "$GATEWAY_ENV" ]] || die "Gateway not installed ($GATEWAY_ENV). Run litellm-gateway.sh install first."
+    local key
+    key="$( set +u; set -a; source "$GATEWAY_ENV"; printf '%s' "${LITELLM_MASTER_KEY:-}" )"
+    [[ -n "$key" ]] || die "LITELLM_MASTER_KEY not found in $GATEWAY_ENV"
+    printf '%s' "$key"
+}
+
+# Clear the finished marker and (re)start the agent from its main prompt.
+agent_restart() {
+    sbx rm -f "/var/lib/agents/$1/done"
+    sbx systemctl enable "agent@$1" >/dev/null 2>&1
+    sbx systemctl restart "agent@$1"
+}
+
+# agent_setup <user> <prompt> <loop-seconds>
+agent_setup() {
+    local user="$1" prompt="$2" loop="$3" key
+    key="$(gateway_key)"
+    sbx install -d -m 700 "/etc/agents/$user" "/var/log/agents/$user" "/var/lib/agents/$user"
+    printf 'GATEWAY_URL=http://127.0.0.1:%s\nMODEL=%s\nAPI_KEY=%s\n' \
+        "$GATEWAY_PORT" "$AGENT_MODEL" "$key" | agent_write "$user" env
+    printf '%s\n' "$prompt" | agent_write "$user" prompt.txt
+    printf '%s\n' "$loop" | agent_write "$user" loop
+    agent_restart "$user"
+}
+
+# Short status suffix for the user list.
+agent_info() {
+    agent_exists "$1" || return 0
+    local state loop
+    if sbx test -f "/var/lib/agents/$1/done"; then
+        state="finished"
+    elif [[ "$(sbx systemctl is-active "agent@$1" 2>/dev/null || true)" == "active" ]]; then
+        state="running"
+    else
+        state="stopped"
+    fi
+    loop="$(sbx cat "/etc/agents/$1/loop" 2>/dev/null || echo 0)"
+    if [[ "${loop:-0}" -gt 0 ]]; then
+        echo " [agent: $state, loop ${loop}s]"
+    else
+        echo " [agent: $state, once]"
+    fi
+}
+
+# Sets PROMPT_TEXT.
+read_prompt() {
+    local p
+    read -rp "Prompt (one line, or @/path/to/file on this host): " p || return 1
+    if [[ "$p" == @* ]]; then
+        [[ -f "${p#@}" ]] || { echo "File not found: ${p#@}"; return 1; }
+        p="$(< "${p#@}")"
+    fi
+    [[ -n "$p" ]] || { echo "Prompt cannot be empty."; return 1; }
+    PROMPT_TEXT="$p"
+}
+
+# Sets LOOP_SECONDS.
+read_loop() {
+    local n
+    read -rp "Loop: seconds to wait between runs (0 = run once) [0]: " n || return 1
+    n="${n:-0}"
+    [[ "$n" =~ ^[0-9]+$ ]] || { echo "Enter a whole number."; return 1; }
+    LOOP_SECONDS="$n"
+}
+
+# Sets PICKED.
+pick_user() {
+    local users=() u n=0 choice
+    mapfile -t users < <(sandbox_users)
+    if (( ${#users[@]} == 0 )); then
+        echo "No users configured."
+        return 1
+    fi
+    echo
+    echo "Select user:"
+    for u in "${users[@]}"; do
+        n=$((n + 1))
+        echo "$n. $u$(agent_info "$u")"
+    done
+    echo "0. Cancel"
+    read -rp "> " choice || return 1
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > n )); then
+        [[ "$choice" == "0" ]] || echo "Invalid choice."
+        return 1
+    fi
+    PICKED="${users[$((choice - 1))]}"
+}
+
+set_agent_prompt() {
+    pick_user || return 0
+    local user="$PICKED"
+    if is_sudo_user "$user"; then
+        echo "Warning: '$user' has sudo; it can read its prompt, logs and gateway key."
+    fi
+    read_prompt || return 0
+    if agent_exists "$user"; then
+        printf '%s\n' "$PROMPT_TEXT" | agent_write "$user" prompt.txt
+        agent_restart "$user"
+    else
+        read_loop || return 0
+        agent_setup "$user" "$PROMPT_TEXT" "$LOOP_SECONDS"
+    fi
+    echo "Agent '$user' started with the new prompt."
+}
+
+set_agent_loop() {
+    pick_user || return 0
+    local user="$PICKED"
+    agent_exists "$user" || { echo "'$user' is not an agent. Use 'Set agent prompt' first."; return 0; }
+    read_loop || return 0
+    printf '%s\n' "$LOOP_SECONDS" | agent_write "$user" loop
+    agent_restart "$user"
+    echo "Agent '$user' restarted (loop: ${LOOP_SECONDS}s, 0 = once)."
+}
+
+monitor_agent() {
+    local user="$1"
+    valid_user_name "$user" || die "Invalid username '$user'."
+    agent_exists "$user" || { echo "'$user' is not an agent."; return 0; }
+    echo "Monitoring '$user' (Ctrl-C to stop)..."
+    trap : INT
+    sbx sh -c "touch '/var/log/agents/$user/log.jsonl'; exec tail -n 50 -F '/var/log/agents/$user/log.jsonl'" \
+        | python3 -u -c "$LOG_FORMATTER" || true
+    trap - INT
+}
+
+logs_agent() {
+    check_installation
+    container_running || die "Sandbox '$NAME' is not running. Run: $0 start"
+    local user="${1:-}"
+    if [[ -z "$user" ]]; then
+        pick_user || return 0
+        user="$PICKED"
+    fi
+    monitor_agent "$user"
 }
 
 # ---------------------------------------------------------------- lifecycle
@@ -382,6 +614,7 @@ start_sandbox() {
         "${LXC[@]}" start "$NAME"
         wait_for_ip >/dev/null || echo "Warning: no IP address yet."
     fi
+    setup_agent_runtime
     print_connection_info
 }
 
@@ -464,7 +697,7 @@ uninstall_sandbox() {
 
 usage() {
     cat <<EOF
-Usage: $0 {install|config|start|stop|status|shell|uninstall} [name]
+Usage: $0 {install|config|start|stop|status|shell|logs|uninstall} [name]
 
   install [name]   Install LXD, create the sandbox (asks for a name, default: $DEFAULT_NAME)
   config           Menu: list / add / remove users in the sandbox
@@ -472,6 +705,7 @@ Usage: $0 {install|config|start|stop|status|shell|uninstall} [name]
   stop             Stop the sandbox
   status           Show whether the sandbox is running
   shell            Open a root shell inside the sandbox (no SSH needed)
+  logs [user]      Live-monitor an agent's conversation (name = the user, not the sandbox)
   uninstall        Delete the sandbox (and optionally LXD)
 
 The name can also be given with the SANDBOX_NAME environment variable.
@@ -493,6 +727,10 @@ case "$cmd" in
             shell)     shell_sandbox ;;
             uninstall) uninstall_sandbox ;;
         esac
+        ;;
+    logs)
+        resolve_name ""
+        logs_agent "${2:-}"
         ;;
     *)
         usage

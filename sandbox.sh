@@ -2,7 +2,7 @@
 #
 # sandbox.sh - LXD/LXC sandbox manager (Ubuntu / Lubuntu)
 #
-# Usage: ./sandbox.sh {install|config|start|stop|status|shell|logs|agent|uninstall} [name]
+# Usage: ./sandbox.sh {install|config|start|stop|status|shell|logs|agent|forward|unforward|uninstall} [name]
 #
 set -Eeuo pipefail
 
@@ -799,6 +799,66 @@ logs_agent() {
     monitor_agent "$user"
 }
 
+# ---------------------------------------------------------------- port forwarding
+#
+# forward <port>: make the host's 127.0.0.1:<port> reachable as 127.0.0.1:<port>
+# inside the sandbox (an LXC proxy device; persists across restarts).
+
+valid_port() {
+    [[ "$1" =~ ^[0-9]+$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 ))
+}
+
+forward_exists() {
+    "${LXC[@]}" config device list "$NAME" 2>/dev/null | grep -qx "fwd-$1"
+}
+
+list_forwards() {
+    local found="" dev
+    while read -r dev; do
+        [[ "$dev" == fwd-* ]] || continue
+        echo "  host 127.0.0.1:${dev#fwd-}  ->  sandbox 127.0.0.1:${dev#fwd-}"
+        found=1
+    done < <("${LXC[@]}" config device list "$NAME" 2>/dev/null)
+    [[ -n "$found" ]] || echo "  (no forwarded ports)"
+}
+
+forward_port() {
+    check_installation
+    local port="${1:-}"
+    if [[ -z "$port" ]]; then
+        echo "Forwarded ports of sandbox '$NAME':"
+        list_forwards
+        return
+    fi
+    valid_port "$port" || die "Invalid port '$port'."
+    port=$((10#$port))
+    if [[ "$port" == "$GATEWAY_PORT" || "$port" == "$SEARXNG_PORT" ]]; then
+        die "Port $port is already used for the LiteLLM/SearXNG gateways."
+    fi
+    if forward_exists "$port"; then
+        echo "Port $port is already forwarded."
+        return
+    fi
+    "${LXC[@]}" config device add "$NAME" "fwd-$port" proxy bind=instance \
+        listen="tcp:127.0.0.1:$port" connect="tcp:127.0.0.1:$port" >/dev/null \
+        || die "Could not forward port $port."
+    echo "Forwarded: agents in '$NAME' can now use http://127.0.0.1:$port"
+    (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null \
+        || echo "Note: nothing is listening on the host's 127.0.0.1:$port yet."
+    echo "Warning: every agent in the sandbox can reach this service."
+}
+
+unforward_port() {
+    check_installation
+    local port="${1:-}"
+    valid_port "$port" || die "Usage: $0 unforward <port>"
+    port=$((10#$port))
+    forward_exists "$port" || die "Port $port is not forwarded."
+    "${LXC[@]}" config device remove "$NAME" "fwd-$port" >/dev/null \
+        || die "Could not remove the forward for port $port."
+    echo "Removed forward for port $port."
+}
+
 # ---------------------------------------------------------------- lifecycle
 
 start_sandbox() {
@@ -893,7 +953,7 @@ uninstall_sandbox() {
 
 usage() {
     cat <<EOF
-Usage: $0 {install|config|start|stop|status|shell|logs|agent|uninstall} [name]
+Usage: $0 {install|config|start|stop|status|shell|logs|agent|forward|unforward|uninstall} [name]
 
   install [name]   Install LXD, create the sandbox (asks for a name, default: $DEFAULT_NAME)
   config           Menu: list / add / remove users in the sandbox
@@ -903,6 +963,8 @@ Usage: $0 {install|config|start|stop|status|shell|logs|agent|uninstall} [name]
   shell            Open a root shell inside the sandbox (no SSH needed)
   agent <action> [user]
                    action = start|stop|pause|resume one agent (no user = pick from a list)
+  forward [port]   Make the host's 127.0.0.1:<port> reachable inside the sandbox (no port = list)
+  unforward <port> Remove a forwarded port
   logs [user]      Live-monitor an agent's conversation (name = the user, not the sandbox)
   uninstall        Delete the sandbox (and optionally LXD)
 
@@ -933,6 +995,14 @@ case "$cmd" in
     agent)
         resolve_name ""
         agent_cmd "${2:-}" "${3:-}"
+        ;;
+    forward)
+        resolve_name ""
+        forward_port "${2:-}"
+        ;;
+    unforward)
+        resolve_name ""
+        unforward_port "${2:-}"
         ;;
     *)
         usage

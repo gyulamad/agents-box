@@ -14,6 +14,7 @@ SSHD_DROPIN="/etc/ssh/sshd_config.d/50-sandbox.conf"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATEWAY_ENV="$HOME/litellm-gateway/.env"
 GATEWAY_PORT="4000"
+SEARXNG_PORT="8888"
 AGENT_MODEL="free-smart"
 
 export PATH="$PATH:/snap/bin"
@@ -499,6 +500,11 @@ setup_agent_runtime() {
     if ! "${LXC[@]}" config device show "$NAME" | grep -q '^gateway:'; then
         "${LXC[@]}" config device add "$NAME" gateway proxy bind=instance \
             listen="tcp:127.0.0.1:$GATEWAY_PORT" connect="tcp:127.0.0.1:$GATEWAY_PORT"
+    fi
+    # Same for the host's SearXNG (searxng-gateway.sh).
+    if ! "${LXC[@]}" config device show "$NAME" | grep -q '^searxng:'; then
+        "${LXC[@]}" config device add "$NAME" searxng proxy bind=instance \
+            listen="tcp:127.0.0.1:$SEARXNG_PORT" connect="tcp:127.0.0.1:$SEARXNG_PORT"
     fi
     "${LXC[@]}" file push "$SCRIPT_DIR/agent.py" "$NAME/opt/agent/agent.py" \
         --create-dirs --uid 0 --gid 0 --mode 0755

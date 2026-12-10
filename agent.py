@@ -41,7 +41,9 @@ SYSTEM_SUFFIX = (
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
-    "to reach .onion sites)."
+    "to reach .onion sites).\n"
+    "Web search: curl -s 'http://127.0.0.1:8888/search?q=QUERY&format=json' "
+    "(SearXNG; URL-encode the query; results are in the 'results' list)."
 )
 
 TOOLS = [
@@ -116,7 +118,8 @@ def run_shell(cmd):
            "LANG": "C.UTF-8",
            "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright",
            "AGENT_BROWSER_EXECUTABLE_PATH": "/usr/local/bin/chromium",
-           "TOR_SOCKS": "socks5h://127.0.0.1:9050", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"}
+           "TOR_SOCKS": "socks5h://127.0.0.1:9050",
+           "SEARXNG_URL": "http://127.0.0.1:8888", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"}
     p = subprocess.Popen(["bash", "-c", cmd], cwd=pw.pw_dir, env=env, preexec_fn=demote,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, start_new_session=True)

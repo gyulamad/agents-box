@@ -7,6 +7,8 @@ ENV_FILE="$INSTALL_DIR/.env"
 CONFIG_FILE="$INSTALL_DIR/config.yaml"
 HOST="127.0.0.1"
 PORT="4000"
+PID_FILE="$INSTALL_DIR/litellm.pid"
+LOG_FILE="$INSTALL_DIR/litellm.log"
 
 die() {
     echo "ERROR: $*" >&2
@@ -343,12 +345,22 @@ config_gateway() {
     done
 }
 
-start_gateway() {
+# Is the process in the PID file ours and alive?
+is_running() {
+    local pid
+    pid="$(cat "$PID_FILE" 2>/dev/null)" || return 1
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "$INSTALL_DIR"
+}
+
+# Foreground launch.
+run_gateway() {
     check_installation
 
     [[ -s "$PROVIDERS_FILE" ]] || echo "Warning: no APIs configured. Run: $0 config"
 
-    echo "Starting LiteLLM gateway..."
+    echo "Running LiteLLM gateway in the foreground (Ctrl+C to stop)..."
     cd "$INSTALL_DIR"
 
     set -a
@@ -361,12 +373,74 @@ start_gateway() {
         --port "$PORT"
 }
 
+start_gateway() {
+    check_installation
+
+    if is_running; then
+        echo "Gateway is already running (pid $(cat "$PID_FILE")) at http://$HOST:$PORT"
+        return
+    fi
+
+    [[ -s "$PROVIDERS_FILE" ]] || echo "Warning: no APIs configured. Run: $0 config"
+
+    echo "Starting LiteLLM gateway..."
+    (
+        cd "$INSTALL_DIR"
+        set -a
+        source "$ENV_FILE"
+        set +a
+        # shellcheck disable=SC2016
+        nohup setsid bash -c 'echo $$ > "$0"; exec "$@"' "$PID_FILE" \
+            "$VENV_DIR/bin/litellm" --config "$CONFIG_FILE" --host "$HOST" --port "$PORT" \
+            >> "$LOG_FILE" 2>&1 < /dev/null &
+    )
+
+    local i
+    for i in $(seq 1 120); do
+        if curl -sS -o /dev/null "http://$HOST:$PORT/health/liveliness" 2>/dev/null; then
+            echo "Gateway is running at http://$HOST:$PORT (log: $LOG_FILE)"
+            return
+        fi
+        is_running || break
+        sleep 0.5
+    done
+    echo "Gateway did not come up. Check: $LOG_FILE" >&2
+    exit 1
+}
+
+stop_gateway() {
+    if ! is_running; then
+        echo "Gateway is not running."
+        rm -f "$PID_FILE"
+        return
+    fi
+
+    local pid i
+    pid="$(cat "$PID_FILE")"
+    echo "Stopping LiteLLM gateway (pid $pid)..."
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    for i in $(seq 1 50); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+    echo "Stopped."
+}
+
 show_status() {
     check_installation
 
     echo "Checking LiteLLM gateway..."
 
-    if curl -fsS "http://$HOST:$PORT/health" >/dev/null 2>&1; then
+    if is_running; then
+        echo "Gateway is running (pid $(cat "$PID_FILE"))."
+    fi
+
+    # Any HTTP answer (even 401) means the server is up.
+    if curl -sS -o /dev/null "http://$HOST:$PORT/health/liveliness" 2>/dev/null; then
         echo "Gateway is responding at http://$HOST:$PORT"
     else
         echo "Gateway is not responding."
@@ -401,6 +475,7 @@ uninstall_gateway() {
         return
     fi
 
+    stop_gateway
     rm -rf -- "$INSTALL_DIR"
 
     echo
@@ -419,6 +494,12 @@ case "${1:-}" in
     start)
         start_gateway
         ;;
+    run)
+        run_gateway
+        ;;
+    stop)
+        stop_gateway
+        ;;
     status)
         show_status
         ;;
@@ -426,7 +507,7 @@ case "${1:-}" in
         uninstall_gateway
         ;;
     *)
-        echo "Usage: $0 {install|config|start|status|uninstall}"
+        echo "Usage: $0 {install|config|start|run|stop|status|uninstall}"
         exit 1
         ;;
 esac

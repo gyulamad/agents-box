@@ -104,21 +104,41 @@ def loop_seconds():
         return 0
 
 
+BAD_TOOL_CALL_NUDGE = (
+    "Your last tool call was rejected because its arguments were not valid JSON. "
+    "Retry with a simpler command: short, no nested quotes or backslash escapes. "
+    "Split complex work into several small commands."
+)
+
+
 def llm(messages, run):
-    body = json.dumps({"model": MODEL, "messages": messages,
-                       "tools": TOOLS, "tool_choice": "auto"}).encode()
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + API_KEY}
+    nudged = False
     for attempt in range(5):
+        body = json.dumps({"model": MODEL, "messages": messages,
+                           "tools": TOOLS, "tool_choice": "auto"}).encode()
         try:
             req = urllib.request.Request(GATEWAY_URL + "/v1/chat/completions", body, headers)
             with urllib.request.urlopen(req, timeout=300) as r:
                 return json.load(r)["choices"][0]["message"]
         except Exception as e:  # network, HTTP error, bad JSON
             detail = ""
+            bad_tool_call = False
             if isinstance(e, urllib.error.HTTPError):
-                detail = e.read()[:500].decode(errors="replace")
+                raw = e.read()[:2000].decode(errors="replace")
+                detail = raw[:500]
+                bad_tool_call = e.code == 400 and ("tool_use_failed" in raw or
+                                                   "parse tool call" in raw.lower())
             log("error", f"gateway request failed (attempt {attempt + 1}/5): {e} {detail}", run)
-            time.sleep(min(60, 5 * 2 ** attempt))
+            if bad_tool_call:
+                # The model produced a malformed tool call: not an outage. Tell it and retry soon.
+                if not nudged:
+                    messages = messages + [{"role": "user", "content": BAD_TOOL_CALL_NUDGE}]
+                    log("nudge", BAD_TOOL_CALL_NUDGE, run)
+                    nudged = True
+                time.sleep(1)
+            else:
+                time.sleep(min(60, 5 * 2 ** attempt))
     raise RuntimeError("gateway unavailable")
 
 

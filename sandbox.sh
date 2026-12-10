@@ -474,9 +474,12 @@ gateway_key() {
 
 # Clear the finished marker and (re)start the agent from its main prompt.
 agent_restart() {
+    setup_agent_runtime   # makes sure the unit and the latest agent.py are in place
     sbx rm -f "/var/lib/agents/$1/done"
-    sbx systemctl enable "agent@$1" >/dev/null 2>&1
-    sbx systemctl restart "agent@$1"
+    sbx systemctl enable --quiet "agent@$1" \
+        || die "Could not enable agent@$1 in the sandbox."
+    sbx systemctl restart "agent@$1" \
+        || die "Could not start agent@$1. See: sudo lxc exec $NAME -- journalctl -u agent@$1"
 }
 
 # agent_setup <user> <prompt> <loop-seconds>
@@ -585,7 +588,7 @@ monitor_agent() {
     local user="$1"
     valid_user_name "$user" || die "Invalid username '$user'."
     agent_exists "$user" || { echo "'$user' is not an agent."; return 0; }
-    echo "Monitoring '$user' (Ctrl-C to stop)..."
+    echo "Monitoring '$user'$(agent_info "$user") (Ctrl-C to stop)..."
     trap : INT
     sbx sh -c "touch '/var/log/agents/$user/log.jsonl'; exec tail -n 50 -F '/var/log/agents/$user/log.jsonl'" \
         | python3 -u -c "$LOG_FORMATTER" || true

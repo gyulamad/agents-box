@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
@@ -46,13 +47,18 @@ SYSTEM_SUFFIX = (
     "`tail ~/task.log` or `pgrep -af CMD` (a `sleep N` between checks must stay "
     "under {timeout}s). Background tasks stop when you stop. "
     "Step limit per run: {steps}.\n"
+    "Prefer the search and browser tools over curl/agent-browser in the shell: "
+    "they take plain arguments, so no quoting is needed.\n"
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
     "to reach .onion sites).\n"
-    "Web search: curl -s 'http://127.0.0.1:8888/search?q=QUERY&format=json' "
-    "(SearXNG; URL-encode the query; results are in the 'results' list)."
+    "Web search: use the search tool (SearXNG)."
 )
+
+BROWSER_ACTIONS = ["open", "snapshot", "click", "fill", "type", "press", "get_text",
+                   "scroll", "screenshot", "back", "close"]
+SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888")
 
 TOOLS = [
     {"type": "function", "function": {
@@ -61,6 +67,26 @@ TOOLS = [
         "parameters": {"type": "object",
                        "properties": {"cmd": {"type": "string", "description": "bash command"}},
                        "required": ["cmd"]}}},
+    {"type": "function", "function": {
+        "name": "search",
+        "description": "Web search (SearXNG). Returns titles, URLs and snippets.",
+        "parameters": {"type": "object",
+                       "properties": {"query": {"type": "string", "description": "plain search text"}},
+                       "required": ["query"]}}},
+    {"type": "function", "function": {
+        "name": "browser",
+        "description": "Drive a headless browser (agent-browser). Typical flow: open a URL, "
+                       "snapshot (lists elements as @refs), then click/fill using a @ref, "
+                       "get_text to read, close when done.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "action": {"type": "string", "enum": BROWSER_ACTIONS},
+                           "target": {"type": "string",
+                                      "description": "open: URL; click/fill/type/get_text: @ref "
+                                                     "(get_text: optional); press: key name; "
+                                                     "scroll: up|down; screenshot: file path"},
+                           "value": {"type": "string", "description": "fill/type: text to enter"}},
+                       "required": ["action"]}}},
     {"type": "function", "function": {
         "name": "finish",
         "description": "Call this when the task defined by your prompt is finished. Ends the run.",
@@ -143,6 +169,10 @@ def llm(messages, run):
 
 
 def run_shell(cmd, timeout):
+    return run_argv(["bash", "-c", cmd], timeout)
+
+
+def run_argv(argv, timeout):
     pw = pwd.getpwnam(USER)
     groups = os.getgrouplist(USER, pw.pw_gid)
 
@@ -157,7 +187,7 @@ def run_shell(cmd, timeout):
            "AGENT_BROWSER_EXECUTABLE_PATH": "/usr/local/bin/chromium",
            "TOR_SOCKS": "socks5h://127.0.0.1:9050",
            "SEARXNG_URL": "http://127.0.0.1:8888", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"}
-    p = subprocess.Popen(["bash", "-c", cmd], cwd=pw.pw_dir, env=env, preexec_fn=demote,
+    p = subprocess.Popen(argv, cwd=pw.pw_dir, env=env, preexec_fn=demote,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, start_new_session=True)
     try:
@@ -171,6 +201,40 @@ def run_shell(cmd, timeout):
     if len(text) > OUT_LIMIT:
         text = text[:OUT_LIMIT] + f"\n[truncated {len(text) - OUT_LIMIT} chars]"
     return f"exit code: {p.returncode}\n{text}{note}"
+
+
+def run_search(query, timeout=30, limit=8):
+    if not query.strip():
+        return "error: empty query"
+    url = SEARXNG_URL + "/search?" + urllib.parse.urlencode({"q": query, "format": "json"})
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            results = json.load(r).get("results", [])[:limit]
+    except Exception as e:
+        return f"error: search failed: {e}"
+    if not results:
+        return "no results"
+    text = "\n\n".join(f"{i}. {x.get('title', '')}\n{x.get('url', '')}\n{(x.get('content') or '')[:300]}"
+                       for i, x in enumerate(results, 1))
+    return text[:OUT_LIMIT]
+
+
+def run_browser(args, timeout):
+    action = str(args.get("action", ""))
+    target = str(args.get("target", "") or "")
+    value = str(args.get("value", "") or "")
+    if action not in BROWSER_ACTIONS:
+        return f"error: unknown action '{action}'; use one of {', '.join(BROWSER_ACTIONS)}"
+    if action in ("open", "click", "fill", "type", "press", "screenshot") and not target:
+        return f"error: '{action}' needs target"
+    if action in ("fill", "type") and not value:
+        return f"error: '{action}' needs value"
+    argv = {"snapshot": ["snapshot", "-i"],
+            "get_text": ["get", "text"] + ([target] if target else []),
+            "scroll": ["scroll", target or "down"]}.get(action)
+    if argv is None:
+        argv = [action] + [x for x in (target, value) if x]
+    return run_argv(["agent-browser"] + argv, timeout)
 
 
 def run_once(run):
@@ -220,6 +284,15 @@ def run_once(run):
                 cmd = str(args.get("cmd", ""))
                 log("tool_call", cmd, run)
                 result = run_shell(cmd, cmd_timeout)
+                log("tool_result", result, run)
+            elif name == "search":
+                query = str(args.get("query", ""))
+                log("tool_call", f"search: {query}", run)
+                result = run_search(query)
+                log("tool_result", result, run)
+            elif name == "browser":
+                log("tool_call", "browser: " + json.dumps(args, ensure_ascii=False), run)
+                result = run_browser(args, cmd_timeout)
                 log("tool_result", result, run)
             else:
                 result = f"unknown tool: {name}"

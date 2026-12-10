@@ -2,7 +2,7 @@
 #
 # sandbox.sh - LXD/LXC sandbox manager (Ubuntu / Lubuntu)
 #
-# Usage: ./sandbox.sh {install|config|start|stop|status|shell|logs|uninstall} [name]
+# Usage: ./sandbox.sh {install|config|start|stop|status|shell|logs|agent|uninstall} [name]
 #
 set -Eeuo pipefail
 
@@ -386,7 +386,8 @@ config_sandbox() {
         echo "4. Set agent prompt (starts the agent)"
         echo "5. Set agent loop mode"
         echo "6. Monitor agent"
-        echo "7. Exit"
+        echo "7. Start / stop / pause / resume agent"
+        echo "8. Exit"
         read -rp "> " choice || return 0
 
         case "$choice" in
@@ -396,7 +397,8 @@ config_sandbox() {
             4) set_agent_prompt ;;
             5) set_agent_loop ;;
             6) pick_user && monitor_agent "$PICKED" || true ;;
-            7) return 0 ;;
+            7) control_agent ;;
+            8) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done
@@ -435,7 +437,7 @@ for line in sys.stdin:
     except ValueError:
         print(line.rstrip(), flush=True)
         continue
-    print("%s [run %s] %-11s %s" % (str(e.get("ts", ""))[11:19], e.get("run", "-"),
+    print("%s [run %s] %-11s %s" % (str(e.get("ts", ""))[11:19], e.get("run") or "-",
           e.get("event", ""), str(e.get("content", "")).rstrip()), flush=True)
 EOF
 )"
@@ -475,6 +477,7 @@ gateway_key() {
 # Clear the finished marker and (re)start the agent from its main prompt.
 agent_restart() {
     setup_agent_runtime   # makes sure the unit and the latest agent.py are in place
+    agent_unpause "$1"
     sbx rm -f "/var/lib/agents/$1/done"
     sbx systemctl enable --quiet "agent@$1" \
         || die "Could not enable agent@$1 in the sandbox."
@@ -501,7 +504,7 @@ agent_info() {
     if sbx test -f "/var/lib/agents/$1/done"; then
         state="finished"
     elif [[ "$(sbx systemctl is-active "agent@$1" 2>/dev/null || true)" == "active" ]]; then
-        state="running"
+        if sbx test -f "/run/agent-paused-$1"; then state="paused"; else state="running"; fi
     else
         state="stopped"
     fi
@@ -582,6 +585,107 @@ set_agent_loop() {
     printf '%s\n' "$LOOP_SECONDS" | agent_write "$user" loop
     agent_restart "$user"
     echo "Agent '$user' restarted (loop: ${LOOP_SECONDS}s, 0 = once)."
+}
+
+# Resume frozen processes and clear the pause marker (the marker lives in /run, so a reboot clears it).
+agent_unpause() {
+    sbx systemctl kill --signal=SIGCONT "agent@$1" >/dev/null 2>&1 || true
+    sbx rm -f "/run/agent-paused-$1"
+}
+
+# Add a line to the agent's log so control actions show up in the monitor.
+agent_note() {
+    sbx sh -c 'printf "{\"ts\": \"%s\", \"run\": null, \"event\": \"control\", \"content\": \"%s\"}\n" "$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" "$2" >> "/var/log/agents/$1/log.jsonl"' _ "$1" "$2"
+}
+
+# agent_action <start|stop|pause|resume> <user>
+#   start  - enable + start from the main prompt (a finished run-once agent runs again)
+#   stop   - stop + disable, so it also stays down when the sandbox starts
+#   pause  - freeze the agent and everything it runs (SIGSTOP); keeps its state
+#   resume - continue a paused agent (SIGCONT)
+agent_action() {
+    local action="$1" user="$2" active
+    valid_user_name "$user" || die "Invalid username '$user'."
+    agent_exists "$user" || { echo "'$user' is not an agent."; return 0; }
+    active="$(sbx systemctl is-active "agent@$user" 2>/dev/null || true)"
+    case "$action" in
+        start)
+            if [[ "$active" == "active" ]] && ! sbx test -f "/run/agent-paused-$user"; then
+                echo "Agent '$user' is already running."
+                return 0
+            fi
+            agent_restart "$user"
+            agent_note "$user" "started"
+            echo "Agent '$user' started."
+            ;;
+        stop)
+            agent_unpause "$user"
+            agent_note "$user" "stopped"
+            sbx systemctl disable --now --quiet "agent@$user" >/dev/null 2>&1 || true
+            echo "Agent '$user' stopped (it stays stopped until you start it)."
+            ;;
+        pause)
+            if [[ "$active" != "active" ]]; then
+                echo "Agent '$user' is not running."
+                return 0
+            fi
+            if sbx test -f "/run/agent-paused-$user"; then
+                echo "Agent '$user' is already paused."
+                return 0
+            fi
+            agent_note "$user" "paused"
+            sbx systemctl kill --signal=SIGSTOP "agent@$user"
+            sbx touch "/run/agent-paused-$user"
+            echo "Agent '$user' paused."
+            ;;
+        resume)
+            if ! sbx test -f "/run/agent-paused-$user"; then
+                echo "Agent '$user' is not paused."
+                return 0
+            fi
+            agent_unpause "$user"
+            agent_note "$user" "resumed"
+            echo "Agent '$user' resumed."
+            ;;
+        *) die "Unknown action '$action'." ;;
+    esac
+}
+
+control_agent() {
+    pick_user || return 0
+    local user="$PICKED" choice
+    agent_exists "$user" || { echo "'$user' is not an agent."; return 0; }
+    echo
+    echo "Agent '$user'$(agent_info "$user"):"
+    echo "1. Start"
+    echo "2. Stop"
+    echo "3. Pause"
+    echo "4. Resume"
+    echo "0. Cancel"
+    read -rp "> " choice || return 0
+    case "$choice" in
+        1) agent_action start "$user" ;;
+        2) agent_action stop "$user" ;;
+        3) agent_action pause "$user" ;;
+        4) agent_action resume "$user" ;;
+        *) ;;
+    esac
+}
+
+# CLI: ./sandbox.sh agent {start|stop|pause|resume} [user]
+agent_cmd() {
+    check_installation
+    container_running || die "Sandbox '$NAME' is not running. Run: $0 start"
+    local action="${1:-}" user="${2:-}"
+    case "$action" in
+        start | stop | pause | resume) ;;
+        *) die "Usage: $0 agent {start|stop|pause|resume} [user]" ;;
+    esac
+    if [[ -z "$user" ]]; then
+        pick_user || return 0
+        user="$PICKED"
+    fi
+    agent_action "$action" "$user"
 }
 
 monitor_agent() {
@@ -700,7 +804,7 @@ uninstall_sandbox() {
 
 usage() {
     cat <<EOF
-Usage: $0 {install|config|start|stop|status|shell|logs|uninstall} [name]
+Usage: $0 {install|config|start|stop|status|shell|logs|agent|uninstall} [name]
 
   install [name]   Install LXD, create the sandbox (asks for a name, default: $DEFAULT_NAME)
   config           Menu: list / add / remove users in the sandbox
@@ -708,6 +812,8 @@ Usage: $0 {install|config|start|stop|status|shell|logs|uninstall} [name]
   stop             Stop the sandbox
   status           Show whether the sandbox is running
   shell            Open a root shell inside the sandbox (no SSH needed)
+  agent <action> [user]
+                   action = start|stop|pause|resume one agent (no user = pick from a list)
   logs [user]      Live-monitor an agent's conversation (name = the user, not the sandbox)
   uninstall        Delete the sandbox (and optionally LXD)
 
@@ -734,6 +840,10 @@ case "$cmd" in
     logs)
         resolve_name ""
         logs_agent "${2:-}"
+        ;;
+    agent)
+        resolve_name ""
+        agent_cmd "${2:-}" "${3:-}"
         ;;
     *)
         usage

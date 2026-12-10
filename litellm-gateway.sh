@@ -95,7 +95,10 @@ write_config() {
     chmod 600 "$CONFIG_FILE"
 }
 
-# Print free/usable model IDs for a provider, one per line. Key is read from $API_KEY.
+# Print free, tool-calling-capable model IDs for a provider, one per line.
+# Key is read from $API_KEY. Agents need tool calls, so models without them are dropped:
+#   openrouter: uses the "tools" entry in supported_parameters (reliable)
+#   groq/gemini: the API has no capability flag, so non-tool model families are skipped by name
 fetch_models() {
     python3 - "$1" <<'PY'
 import json, os, sys, urllib.request
@@ -109,9 +112,10 @@ def get(url, headers):
 
 try:
     if provider == "groq":
-        # Every Groq model is available on the free tier (rate-limited); skip non-chat models.
+        # Every Groq model is available on the free tier (rate-limited). Skip non-chat models and
+        # compound (server-side tools only, no local function calling).
         d = get("https://api.groq.com/openai/v1/models", {"Authorization": "Bearer " + key})
-        skip = ("whisper", "tts", "guard", "orpheus")
+        skip = ("whisper", "tts", "guard", "orpheus", "compound")
         ids = [m["id"] for m in d["data"]
                if m.get("active", True) and not any(x in m["id"] for x in skip)]
     elif provider == "gemini":
@@ -119,6 +123,9 @@ try:
                 {"x-goog-api-key": key})
         ids = [m["name"].split("/", 1)[-1] for m in d.get("models", [])
                if "generateContent" in m.get("supportedGenerationMethods", [])]
+        # Gemma and media/embedding models do not support function calling.
+        skip = ("gemma", "tts", "image", "audio", "embedding", "aqa", "imagen", "veo", "learnlm", "robotics")
+        ids = [i for i in ids if not any(x in i for x in skip)]
     elif provider == "openrouter":
         d = get("https://openrouter.ai/api/v1/models", {"Authorization": "Bearer " + key})
         def free(m):
@@ -130,7 +137,8 @@ try:
             except (KeyError, ValueError, TypeError):
                 return False
         ids = [m["id"] for m in d["data"]
-               if free(m) and "text" in m.get("architecture", {}).get("output_modalities", ["text"])]
+               if free(m) and "tools" in m.get("supported_parameters", [])
+               and "text" in m.get("architecture", {}).get("output_modalities", ["text"])]
     else:
         sys.exit("Unknown provider")
 except Exception as e:
@@ -227,14 +235,14 @@ add_api() {
     echo
     [[ -n "$key" ]] || { echo "API key cannot be empty."; return; }
 
-    echo "Fetching available free models..."
+    echo "Fetching available free models with tool-call support..."
     local models_out
     if ! models_out="$(API_KEY="$key" fetch_models "$provider")"; then
         echo "Failed to fetch models (check the API key and network)."
         return
     fi
     if [[ -z "$models_out" ]]; then
-        echo "No free models found."
+        echo "No free models with tool-call support found."
         return
     fi
     local models=()

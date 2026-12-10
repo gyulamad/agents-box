@@ -52,6 +52,9 @@ SYSTEM_SUFFIX = (
     "tor_browser works exactly like agent_browser but every request goes through Tor, "
     "so use it to browse .onion sites (and for anonymous browsing). It is a separate "
     "browser session from agent_browser; close it when done.\n"
+    "File tools: use edit_file to replace an exact string with another in a file "
+    "(old must match exactly once unless replace_all is true) instead of rewriting whole "
+    "files with the shell, and grep_files to search your local files (regex, line numbers).\n"
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
@@ -106,6 +109,28 @@ TOOLS = [
                                                      "scroll: up|down; screenshot: file path"},
                            "value": {"type": "string", "description": "fill/type: text to enter"}},
                        "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "edit_file",
+        "description": "Replace a string with another in a file. 'old' must match exactly once "
+                       "(include surrounding lines to make it unique) unless replace_all is true.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "path": {"type": "string", "description": "file path (relative to home or absolute)"},
+                           "old": {"type": "string", "description": "exact text to replace"},
+                           "new": {"type": "string", "description": "replacement text (may be empty)"},
+                           "replace_all": {"type": "boolean", "description": "replace every occurrence"}},
+                       "required": ["path", "old", "new"]}}},
+    {"type": "function", "function": {
+        "name": "grep_files",
+        "description": "Search local files (grep -rnE). Returns file:line:text matches.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "pattern": {"type": "string", "description": "regex (or literal if fixed is true)"},
+                           "path": {"type": "string", "description": "file or directory, default: home"},
+                           "glob": {"type": "string", "description": "only files matching, e.g. *.py"},
+                           "ignore_case": {"type": "boolean"},
+                           "fixed": {"type": "boolean", "description": "treat pattern as literal text"}},
+                       "required": ["pattern"]}}},
     {"type": "function", "function": {
         "name": "finish",
         "description": "Call this when the task defined by your prompt is finished. Ends the run.",
@@ -259,6 +284,64 @@ def run_browser(args, timeout, tor=False):
     return run_argv(["agent-browser"] + pre + argv, timeout)
 
 
+EDIT_SCRIPT = r"""
+import os, sys
+path, old, new, every = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+if not old:
+    sys.exit("error: 'old' is empty")
+if old == new:
+    sys.exit("error: 'old' and 'new' are identical")
+try:
+    with open(path, newline="") as f:
+        text = f.read()
+except (OSError, UnicodeDecodeError) as e:
+    sys.exit(f"error: cannot read {path}: {e}")
+n = text.count(old)
+if n == 0:
+    sys.exit("error: 'old' not found in file")
+if n > 1 and not every:
+    sys.exit(f"error: 'old' matches {n} times; add context to make it unique or set replace_all")
+tmp = path + ".edit.tmp"
+try:
+    with open(tmp, "w", newline="") as f:
+        f.write(text.replace(old, new))
+    os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+    os.replace(tmp, path)
+except OSError as e:
+    sys.exit(f"error: cannot write {path}: {e}")
+print(f"ok: replaced {n} occurrence(s) in {path}")
+"""
+
+
+def run_edit(args, timeout):
+    path = str(args.get("path", ""))
+    if not path:
+        return "error: 'path' is required"
+    if "old" not in args or "new" not in args:
+        return "error: 'old' and 'new' are required"
+    every = "1" if args.get("replace_all") in (True, "true", "True", 1) else "0"
+    return run_argv(["python3", "-I", "-c", EDIT_SCRIPT, path,
+                     str(args["old"]), str(args["new"]), every], timeout)
+
+
+def run_grep(args, timeout):
+    pattern = str(args.get("pattern", ""))
+    if not pattern:
+        return "error: 'pattern' is required"
+    argv = ["grep", "-rnI", "--exclude-dir=.git", "--exclude-dir=node_modules",
+            "--exclude-dir=.cache", "-m", "100"]
+    argv.append("-F" if args.get("fixed") in (True, "true", "True", 1) else "-E")
+    if args.get("ignore_case") in (True, "true", "True", 1):
+        argv.append("-i")
+    if args.get("glob"):
+        argv.append("--include=" + str(args["glob"]))
+    argv += ["-e", pattern, "--", str(args.get("path") or ".")]
+    out = run_argv(argv, timeout)
+    if out.startswith("exit code: 1\n"):
+        return "no matches"
+    return out
+
+
 def run_once(run):
     """One full run from the main prompt. Returns (status, summary)."""
     prompt = read(f"{CONF}/prompt.txt").strip()
@@ -319,6 +402,14 @@ def run_once(run):
             elif name in ("tor_browser", "tor-browser"):
                 log("tool_call", "tor_browser: " + json.dumps(args, ensure_ascii=False), run)
                 result = run_browser(args, cmd_timeout, tor=True)
+                log("tool_result", result, run)
+            elif name == "edit_file":
+                log("tool_call", "edit_file: " + json.dumps(args, ensure_ascii=False), run)
+                result = run_edit(args, cmd_timeout)
+                log("tool_result", result, run)
+            elif name == "grep_files":
+                log("tool_call", "grep_files: " + json.dumps(args, ensure_ascii=False), run)
+                result = run_grep(args, cmd_timeout)
                 log("tool_result", result, run)
             else:
                 result = f"unknown tool: {name}"

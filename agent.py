@@ -57,6 +57,9 @@ SYSTEM_SUFFIX = (
     "or overwrite it with the given content (parent directories are created), delete_file "
     "to remove a file (or a directory with recursive), and grep_files to search your local "
     "files (regex, line numbers). Prefer them over shell heredocs/sed/rm: no quoting needed.\n"
+    "Scripts: use run_script to run python, bash or node code given as plain text "
+    "(multi-line is fine, no quoting or heredocs needed). It has the same timeout as shell; "
+    "for longer jobs write the script with write_file and start it in the background.\n"
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
@@ -66,6 +69,10 @@ SYSTEM_SUFFIX = (
 
 BROWSER_ACTIONS = ["open", "snapshot", "click", "fill", "type", "press", "get_text",
                    "scroll", "screenshot", "back", "close"]
+SCRIPT_LANGS = ["python", "bash", "node"]
+SCRIPT_CMDS = {"python": ["python3", "-c"], "python3": ["python3", "-c"], "py": ["python3", "-c"],
+               "bash": ["bash", "-c"], "sh": ["bash", "-c"], "shell": ["bash", "-c"],
+               "node": ["node", "-e"], "javascript": ["node", "-e"], "js": ["node", "-e"]}
 SEARXNG_URL = os.environ.get("SEARXNG_URL", "http://127.0.0.1:8888")
 
 TOOLS = [
@@ -111,6 +118,16 @@ TOOLS = [
                                                      "scroll: up|down; screenshot: file path"},
                            "value": {"type": "string", "description": "fill/type: text to enter"}},
                        "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "run_script",
+        "description": "Run code directly: python (python3), bash or node. Multi-line code is "
+                       "fine, no quoting needed. Runs in your home directory, non-interactive. "
+                       "Returns the exit code and output.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "language": {"type": "string", "enum": SCRIPT_LANGS},
+                           "code": {"type": "string", "description": "source code to run"}},
+                       "required": ["language", "code"]}}},
     {"type": "function", "function": {
         "name": "edit_file",
         "description": "Replace a string with another in a file. 'old' must match exactly once "
@@ -398,6 +415,16 @@ def run_delete(args, timeout):
     return run_argv(["python3", "-I", "-c", DELETE_SCRIPT, path, rec], timeout)
 
 
+def run_script(args, timeout):
+    lang = str(args.get("language", "")).lower()
+    code = str(args.get("code", ""))
+    if lang not in SCRIPT_CMDS:
+        return f"error: unknown language '{lang}'; use one of {', '.join(SCRIPT_LANGS)}"
+    if not code.strip():
+        return "error: 'code' is required"
+    return run_argv(SCRIPT_CMDS[lang] + [code], timeout)
+
+
 def run_grep(args, timeout):
     pattern = str(args.get("pattern", ""))
     if not pattern:
@@ -476,6 +503,10 @@ def run_once(run):
             elif name in ("tor_browser", "tor-browser"):
                 log("tool_call", "tor_browser: " + json.dumps(args, ensure_ascii=False), run)
                 result = run_browser(args, cmd_timeout, tor=True)
+                log("tool_result", result, run)
+            elif name == "run_script":
+                log("tool_call", f"run_script ({args.get('language')}):\n{args.get('code', '')}", run)
+                result = run_script(args, cmd_timeout)
                 log("tool_result", result, run)
             elif name == "edit_file":
                 log("tool_call", "edit_file: " + json.dumps(args, ensure_ascii=False), run)

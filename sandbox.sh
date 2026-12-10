@@ -448,13 +448,45 @@ EOF
 AGENT_TOOLS_SCRIPT="$(cat <<'EOF'
 set -Eeuo pipefail
 export DEBIAN_FRONTEND=noninteractive
-VERSION=1
+VERSION=2
 STAMP=/var/lib/agents-tools.version
+NODE_MAJOR=22
+NODE_DIST="${NODE_DIST:-https://nodejs.org/dist/latest-v$NODE_MAJOR.x}"
+NODE_PREFIX="${NODE_PREFIX:-/usr/local}"
+export PATH="$NODE_PREFIX/bin:$PATH"
 export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+
+node_ok() {
+    local v
+    v="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+    (( v >= NODE_MAJOR ))
+}
+
+# Ubuntu's nodejs is too old (agent-browser needs >= 22): use the official tarball.
+install_node() {
+    local arch tmp file
+    case "$(dpkg --print-architecture)" in
+        amd64) arch=x64 ;;
+        arm64) arch=arm64 ;;
+        *) echo "Unsupported architecture for Node.js" >&2; return 1 ;;
+    esac
+    tmp="$(mktemp -d)"
+    curl -fsSL "$NODE_DIST/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt"
+    file="$(grep -o "node-v[0-9.]*-linux-$arch\.tar\.xz" "$tmp/SHASUMS256.txt" | head -n1)"
+    [[ -n "$file" ]] || { echo "No Node.js build found for $arch" >&2; return 1; }
+    curl -fsSL "$NODE_DIST/$file" -o "$tmp/$file"
+    (cd "$tmp" && grep " $file\$" SHASUMS256.txt | sha256sum -c -)
+    apt-get purge -y nodejs npm >/dev/null 2>&1 || true
+    tar -xJf "$tmp/$file" -C "$NODE_PREFIX" --strip-components=1 --no-same-owner \
+        --exclude=CHANGELOG.md --exclude=README.md --exclude=LICENSE
+    rm -rf "$tmp"
+    hash -r
+}
 
 healthy() {
     [[ "$(cat "$STAMP" 2>/dev/null)" == "$VERSION" ]] \
         && command -v tor torsocks curl git node npm pip3 agent-browser playwright >/dev/null 2>&1 \
+        && node_ok \
         && [[ -x /usr/local/bin/chromium ]]
 }
 
@@ -463,8 +495,9 @@ if ! healthy; then
     apt-get install -y --no-install-recommends \
         ca-certificates curl wget git jq ripgrep unzip xz-utils build-essential \
         netcat-openbsd dnsutils socat \
-        python3 python3-pip python3-venv nodejs npm \
+        python3 python3-pip python3-venv \
         tor torsocks proxychains4
+    node_ok || install_node
     pip3 install --break-system-packages --upgrade playwright
     playwright install --with-deps chromium
     chmod -R a+rX /opt/playwright

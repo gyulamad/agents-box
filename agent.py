@@ -47,8 +47,11 @@ SYSTEM_SUFFIX = (
     "`tail ~/task.log` or `pgrep -af CMD` (a `sleep N` between checks must stay "
     "under {timeout}s). Background tasks stop when you stop. "
     "Step limit per run: {steps}.\n"
-    "Prefer the search and agent_browser tools over curl/agent-browser in the shell: "
+    "Prefer the search, agent_browser and tor_browser tools over curl/agent-browser in the shell: "
     "they take plain arguments, so no quoting is needed.\n"
+    "tor_browser works exactly like agent_browser but every request goes through Tor, "
+    "so use it to browse .onion sites (and for anonymous browsing). It is a separate "
+    "browser session from agent_browser; close it when done.\n"
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
@@ -78,6 +81,21 @@ TOOLS = [
         "description": "Drive a headless browser (agent-browser). Typical flow: open a URL, "
                        "snapshot (lists elements as @refs), then click/fill using a @ref, "
                        "get_text to read, close when done.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "action": {"type": "string", "enum": BROWSER_ACTIONS},
+                           "url": {"type": "string", "description": "open: URL to load"},
+                           "target": {"type": "string",
+                                      "description": "open: URL; click/fill/type/get_text: @ref "
+                                                     "(get_text: optional); press: key name; "
+                                                     "scroll: up|down; screenshot: file path"},
+                           "value": {"type": "string", "description": "fill/type: text to enter"}},
+                       "required": ["action"]}}},
+    {"type": "function", "function": {
+        "name": "tor_browser",
+        "description": "Same as agent_browser, but all traffic goes through Tor. Use it to open "
+                       ".onion sites. Separate session: open a URL, snapshot, click/fill, "
+                       "get_text, close when done. Onion sites can be slow; retry on timeout.",
         "parameters": {"type": "object",
                        "properties": {
                            "action": {"type": "string", "enum": BROWSER_ACTIONS},
@@ -220,7 +238,7 @@ def run_search(query, timeout=30, limit=8):
     return text[:OUT_LIMIT]
 
 
-def run_browser(args, timeout):
+def run_browser(args, timeout, tor=False):
     action = str(args.get("action", ""))
     action = {"goto": "open", "navigate": "open", "visit": "open", "text": "get_text",
               "read": "get_text"}.get(action, action)
@@ -237,7 +255,8 @@ def run_browser(args, timeout):
             "scroll": ["scroll", target or "down"]}.get(action)
     if argv is None:
         argv = [action] + [x for x in (target, value) if x]
-    return run_argv(["agent-browser"] + argv, timeout)
+    pre = ["--session", "tor", "--proxy", "socks5://127.0.0.1:9050"] if tor else []
+    return run_argv(["agent-browser"] + pre + argv, timeout)
 
 
 def run_once(run):
@@ -296,6 +315,10 @@ def run_once(run):
             elif name in ("agent_browser", "agent-browser", "browser"):
                 log("tool_call", "browser: " + json.dumps(args, ensure_ascii=False), run)
                 result = run_browser(args, cmd_timeout)
+                log("tool_result", result, run)
+            elif name in ("tor_browser", "tor-browser"):
+                log("tool_call", "tor_browser: " + json.dumps(args, ensure_ascii=False), run)
+                result = run_browser(args, cmd_timeout, tor=True)
                 log("tool_result", result, run)
             else:
                 result = f"unknown tool: {name}"

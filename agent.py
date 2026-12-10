@@ -6,8 +6,9 @@ directories; only the shell tool's commands are executed as <user>.
 
   /etc/agents/<user>/{env,prompt.txt,loop}   config (loop = seconds, 0 = run once)
   /etc/agents/<user>/{max_steps,cmd_timeout} optional limits (max_steps 0 = unlimited)
+  /etc/agents/<user>/context_limit           optional history size limit in characters
   /var/log/agents/<user>/log.jsonl           full conversation log
-  /var/lib/agents/<user>/{result.md,results.log,done,runs}
+  /var/lib/agents/<user>/{result.md,results.log,done,runs,notes.md}
 """
 import json
 import os
@@ -33,6 +34,11 @@ API_KEY = os.environ["API_KEY"]
 DEFAULT_MAX_STEPS = int(os.environ.get("MAX_STEPS", "40"))      # 0 = unlimited
 DEFAULT_CMD_TIMEOUT = int(os.environ.get("CMD_TIMEOUT", "120"))
 OUT_LIMIT = 4000
+DEFAULT_CONTEXT_LIMIT = int(os.environ.get("CONTEXT_LIMIT", "32000"))  # history chars, ~4 per token
+KEEP_RESULTS = 3        # newest tool results that are trimmed last
+STUB_CHARS = 200        # what is left of a trimmed result
+NOTES_LIMIT = 4000
+REPEAT_LIMIT = 3
 
 SYSTEM_SUFFIX = (
     "\n\n---\n"
@@ -64,7 +70,15 @@ SYSTEM_SUFFIX = (
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
     "to reach .onion sites).\n"
-    "Web search: use the search tool (SearXNG)."
+    "Web search: use the search tool (SearXNG).\n"
+    "To read a web page, use fetch_url first (tor=true for .onion); use a browser only if "
+    "the page needs JavaScript or interaction.\n"
+    "To read files, use read_file (line numbers, paged) rather than cat; use list_files to "
+    "see what exists.\n"
+    "Old tool results are trimmed from your history to save space; run the call again if "
+    "you need one.\n"
+    "Memory: you forget everything between runs. Use remember to save short facts that a "
+    "later run needs (progress, what failed, where things are); recall shows them."
 )
 
 BROWSER_ACTIONS = ["open", "snapshot", "click", "fill", "type", "press", "get_text",
@@ -168,6 +182,44 @@ TOOLS = [
                            "fixed": {"type": "boolean", "description": "treat pattern as literal text"}},
                        "required": ["pattern"]}}},
     {"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a text file with line numbers. Long files are returned in pages; "
+                       "the last line says where to continue.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "path": {"type": "string", "description": "file path (relative to home or absolute)"},
+                           "start": {"type": "integer", "description": "first line, default 1"},
+                           "end": {"type": "integer", "description": "last line (inclusive), default: end of file"}},
+                       "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "list_files",
+        "description": "List a directory, or with glob, search it recursively for matching names.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "path": {"type": "string", "description": "directory, default: home"},
+                           "glob": {"type": "string", "description": "name pattern, e.g. *.py"}},
+                       "required": []}}},
+    {"type": "function", "function": {
+        "name": "fetch_url",
+        "description": "HTTP GET a page and return it as readable text. No JavaScript. "
+                       "Long pages are returned in pages; continue with start.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "url": {"type": "string", "description": "http(s) URL"},
+                           "tor": {"type": "boolean", "description": "go through Tor (needed for .onion)"},
+                           "start": {"type": "integer", "description": "character offset, default 0"}},
+                       "required": ["url"]}}},
+    {"type": "function", "function": {
+        "name": "remember",
+        "description": "Save a short note that you will see in future runs.",
+        "parameters": {"type": "object",
+                       "properties": {"note": {"type": "string", "description": "fact to keep"}},
+                       "required": ["note"]}}},
+    {"type": "function", "function": {
+        "name": "recall",
+        "description": "Show your saved notes.",
+        "parameters": {"type": "object", "properties": {}, "required": []}}},
+    {"type": "function", "function": {
         "name": "finish",
         "description": "Call this when the task defined by your prompt is finished. Ends the run.",
         "parameters": {"type": "object",
@@ -217,6 +269,59 @@ BAD_TOOL_CALL_NUDGE = (
 )
 
 
+def history_size(messages):
+    return len(json.dumps(messages, ensure_ascii=False))
+
+
+def trim_history(messages, limit):
+    """Return a copy of the history shrunk to about limit characters.
+
+    In order, until it fits: shorten old tool results and call arguments, drop the
+    oldest turns, shorten the newest results. The system prompt and task stay.
+    """
+    if history_size(messages) <= limit:
+        return messages
+    messages = [dict(m) for m in messages]
+
+    def shorten(m):
+        text = m.get("content") or ""
+        if m["role"] == "tool" and len(text) > STUB_CHARS * 2:
+            m["content"] = text[:STUB_CHARS] + "\n[trimmed from history; run again if needed]"
+        if m.get("tool_calls"):
+            m["tool_calls"] = [
+                {**c, "function": {**c["function"], "arguments": '{"trimmed": true}'}}
+                if len(c["function"].get("arguments") or "") > STUB_CHARS * 2 else c
+                for c in m["tool_calls"]]
+
+    results = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    recent = results[-KEEP_RESULTS:]
+    for m in messages[:recent[0] if recent else 0]:
+        if history_size(messages) <= limit:
+            return messages
+        shorten(m)
+
+    # A turn is an assistant message plus its replies; dropped whole so ids stay paired.
+    head, turns = messages[:2], []
+    for m in messages[2:]:
+        if m["role"] == "assistant" or not turns:
+            turns.append([])
+        turns[-1].append(m)
+    while len(turns) > 1 and history_size(head + sum(turns, [])) > limit:
+        turns.pop(0)
+    messages = head + sum(turns, [])
+
+    for m in messages[2:]:
+        if history_size(messages) <= limit:
+            break
+        shorten(m)
+    return messages
+
+
+CONTEXT_ERRORS = ("context_length", "context length", "context window", "maximum context",
+                  "too many tokens", "request too large", "reduce the length",
+                  "input token count")
+
+
 def llm(messages, run):
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + API_KEY}
     nudged = False
@@ -230,13 +335,20 @@ def llm(messages, run):
         except Exception as e:  # network, HTTP error, bad JSON
             detail = ""
             bad_tool_call = False
+            too_long = False
             if isinstance(e, urllib.error.HTTPError):
                 raw = e.read()[:2000].decode(errors="replace")
                 detail = raw[:500]
                 bad_tool_call = e.code == 400 and ("tool_use_failed" in raw or
                                                    "parse tool call" in raw.lower())
+                too_long = e.code == 413 or (e.code in (400, 429) and
+                                             any(x in raw.lower() for x in CONTEXT_ERRORS))
             log("error", f"gateway request failed (attempt {attempt + 1}/5): {e} {detail}", run)
-            if bad_tool_call:
+            if too_long:
+                messages = trim_history(messages, history_size(messages) // 2)
+                log("info", f"request too large; history cut to {history_size(messages)} chars", run)
+                time.sleep(1)
+            elif bad_tool_call:
                 # The model produced a malformed tool call: not an outage. Tell it and retry soon.
                 if not nudged:
                     messages = messages + [{"role": "user", "content": BAD_TOOL_CALL_NUDGE}]
@@ -443,6 +555,215 @@ def run_grep(args, timeout):
     return out
 
 
+READ_SCRIPT = r"""
+import os, sys
+path, start, end = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+if not os.path.isfile(path):
+    sys.exit(f"error: {path} is not a file")
+out, size, n = [], 0, 0
+try:
+    with open(path, errors="replace") as f:
+        for n, line in enumerate(f, 1):
+            if n < start:
+                continue
+            if end and n > end:
+                break
+            line = line.rstrip("\n")
+            if len(line) > 2000:
+                line = line[:2000] + " [line cut]"
+            line = f"{n}: {line}"
+            if size + len(line) > 3700:
+                out.append(f"[more: continue with start={n}]")
+                break
+            out.append(line)
+            size += len(line) + 1
+except OSError as e:
+    sys.exit(f"error: cannot read {path}: {e}")
+print("\n".join(out) if out else f"no lines in range (file has {n} lines)")
+"""
+
+LIST_SCRIPT = r"""
+import fnmatch, os, sys
+path, pattern = sys.argv[1], sys.argv[2]
+if not os.path.isdir(path):
+    sys.exit(f"error: {path} is not a directory")
+def entries():
+    if not pattern:
+        for e in sorted(os.scandir(path), key=lambda e: e.name):
+            yield e.name + "/" if e.is_dir() else f"{e.name}  ({e.stat(follow_symlinks=False).st_size} bytes)"
+        return
+    for root, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules", ".cache"))
+        for name in sorted(files + dirs):
+            rel = os.path.relpath(os.path.join(root, name), path)
+            if fnmatch.fnmatch(rel if "/" in pattern else name, pattern):
+                yield rel + ("/" if name in dirs else "")
+size = count = 0
+try:
+    for line in entries():
+        if size + len(line) > 3700:
+            print("[more entries not shown; narrow the path or glob]")
+            break
+        print(line)
+        size += len(line) + 1
+        count += 1
+except OSError as e:
+    sys.exit(f"error: cannot list {path}: {e}")
+if not count:
+    print("no matches" if pattern else "empty directory")
+"""
+
+# Runs as the agent user: curl does the request, HTML is reduced to text.
+FETCH_SCRIPT = r"""
+import re, subprocess, sys
+from html.parser import HTMLParser
+url, tor, start, timeout = sys.argv[1], sys.argv[2] == "1", int(sys.argv[3]), sys.argv[4]
+MAX = 2_000_000
+argv = ["curl", "-sSL", "--compressed", "--max-time", timeout, "--max-redirs", "10",
+        "--proto", "=http,https", "--proto-redir", "=http,https",
+        "-A", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+        "-w", "%{stderr}\n%{http_code}\t%{content_type}"]
+if tor:
+    argv += ["--socks5-hostname", "127.0.0.1:9050"]
+p = subprocess.Popen(argv + ["--", url], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+data = p.stdout.read(MAX)
+if len(data) == MAX:
+    p.kill()
+    p.communicate()
+    status, ctype = "200", ""
+else:
+    err = p.communicate()[1].decode(errors="replace")
+    msg, _, meta = err.rpartition("\n")
+    if p.returncode:
+        sys.exit(f"error: fetch failed: {msg.strip()}")
+    status, _, ctype = meta.partition("\t")
+
+class Text(HTMLParser):
+    SKIP = {"script", "style", "noscript", "svg", "template"}
+    BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "title",
+             "section", "article", "header", "footer", "nav", "table", "ul", "ol", "pre"}
+    def __init__(self):
+        super().__init__()
+        self.out, self.skip, self.href = [], 0, None
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+        elif tag in ("td", "th"):
+            self.out.append(" ")
+        elif tag == "a":
+            href = dict(attrs).get("href") or ""
+            self.href = None if href.startswith(("#", "javascript:")) else href
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+        elif tag == "a" and self.href and not self.skip:
+            self.out.append(f" <{self.href}>")
+            self.href = None
+    def handle_data(self, data):
+        if not self.skip:
+            self.out.append(data)
+
+m = re.search(r"charset=([\w-]+)", ctype) or re.search(r"charset=[\"']?([\w-]+)", data[:2000].decode("ascii", "replace"))
+try:
+    text = data.decode(m.group(1) if m else "utf-8", "replace")
+except LookupError:
+    text = data.decode("utf-8", "replace")
+if "html" in ctype or text.lstrip()[:15].lower().startswith(("<!doctype html", "<html")):
+    h = Text()
+    h.feed(text)
+    h.close()
+    text = re.sub(r"[ \t\r\f\v]+", " ", "".join(h.out))
+    text = re.sub(r" ?\n[ \n]*", "\n", text).strip()
+elif b"\0" in data[:2000]:
+    sys.exit(f"error: binary content ({ctype or 'unknown type'}); download it with curl -o")
+page = text[start:start + 3600]
+print(f"HTTP {status}")
+print(page or "(no text)")
+if start + len(page) < len(text):
+    print(f"[more: continue with start={start + len(page)}; {len(text)} chars total]")
+sys.exit(0 if status[:1] == "2" else 1)
+"""
+
+
+def as_int(value, default):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def run_read(args, timeout):
+    path = str(args.get("path", ""))
+    if not path:
+        return "error: 'path' is required"
+    start = max(1, as_int(args.get("start"), 1))
+    end = max(0, as_int(args.get("end"), 0))
+    if end and end < start:
+        return "error: 'end' is before 'start'"
+    return run_argv(["python3", "-I", "-c", READ_SCRIPT, path, str(start), str(end)], timeout)
+
+
+def run_list(args, timeout):
+    return run_argv(["python3", "-I", "-c", LIST_SCRIPT, str(args.get("path") or "."),
+                     str(args.get("glob") or "")], timeout)
+
+
+def run_fetch(args, timeout):
+    url = str(args.get("url", "")).strip()
+    if not url:
+        return "error: 'url' is required"
+    if "://" not in url:
+        url = "http://" + url if ".onion" in url else "https://" + url
+    host = urllib.parse.urlsplit(url).hostname or ""
+    tor = args.get("tor") in (True, "true", "True", 1) or host.endswith(".onion")
+    # curl gets a little less than the command timeout, so its own error is reported.
+    return run_argv(["python3", "-I", "-c", FETCH_SCRIPT, url, "1" if tor else "0",
+                     str(max(0, as_int(args.get("start"), 0))), str(max(1, timeout - 5))], timeout)
+
+
+def read_notes():
+    return read(f"{STATE}/notes.md").strip()
+
+
+def run_remember(args):
+    note = " ".join(str(args.get("note", "")).split())
+    if not note:
+        return "error: 'note' is required"
+    if len(note) > 500:
+        return "error: note is too long (max 500 characters)"
+    lines = [x for x in read_notes().splitlines() if x != "- " + note] + ["- " + note]
+    dropped = 0
+    while len("\n".join(lines)) > NOTES_LIMIT:
+        lines.pop(0)
+        dropped += 1
+    with open(f"{STATE}/notes.md", "w") as f:
+        f.write("\n".join(lines) + "\n")
+    return "ok: saved" + (f" (dropped {dropped} oldest note(s) to make room)" if dropped else "")
+
+
+def failed(result):
+    if result.startswith(("error", "unknown tool")):
+        return True
+    return result.startswith("exit code: ") and not result.startswith("exit code: 0\n")
+
+
+def check_repeat(failures, name, args, result):
+    """Count identical failing calls; add a nudge to the result from the third on."""
+    key = name + " " + json.dumps(args, sort_keys=True)
+    if not failed(result):
+        failures.pop(key, None)
+        return result
+    failures[key] = failures.get(key, 0) + 1
+    if failures[key] < REPEAT_LIMIT:
+        return result
+    return (result + f"\n\n[This exact call has failed {failures[key]} times. Do not repeat it. "
+            "Change approach: check your assumptions, use different arguments or another tool.]")
+
+
 def run_once(run):
     """One full run from the main prompt. Returns (status, summary)."""
     prompt = read(f"{CONF}/prompt.txt").strip()
@@ -453,6 +774,11 @@ def run_once(run):
     cmd_timeout = conf_int("cmd_timeout", DEFAULT_CMD_TIMEOUT, 1)
     system = prompt + SYSTEM_SUFFIX.format(user=USER, home=home, timeout=cmd_timeout,
                                            steps=max_steps or "unlimited")
+    notes = read_notes()
+    if notes:
+        system += "\n\nYour notes from earlier runs:\n" + notes
+    context_limit = conf_int("context_limit", DEFAULT_CONTEXT_LIMIT, 4000)
+    failures = {}
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": "Start the task now. Call finish when done."}]
     log("system", system, run)
@@ -460,6 +786,7 @@ def run_once(run):
     step = 0
     while not max_steps or step < max_steps:
         step += 1
+        messages = trim_history(messages, context_limit)
         msg = llm(messages, run)
         content = msg.get("content") or ""
         calls = msg.get("tool_calls") or []
@@ -524,10 +851,22 @@ def run_once(run):
                 log("tool_call", "grep_files: " + json.dumps(args, ensure_ascii=False), run)
                 result = run_grep(args, cmd_timeout)
                 log("tool_result", result, run)
+            elif name in ("read_file", "list_files", "fetch_url"):
+                log("tool_call", f"{name}: " + json.dumps(args, ensure_ascii=False), run)
+                handler = {"read_file": run_read, "list_files": run_list, "fetch_url": run_fetch}[name]
+                result = handler(args, cmd_timeout)
+                log("tool_result", result, run)
+            elif name in ("remember", "recall"):
+                log("tool_call", f"{name}: " + json.dumps(args, ensure_ascii=False), run)
+                result = run_remember(args) if name == "remember" else read_notes() or "no notes yet"
+                log("tool_result", result, run)
             else:
                 result = f"unknown tool: {name}"
                 log("error", result, run)
-            messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
+            checked = check_repeat(failures, name, args, result)
+            if checked != result:
+                log("nudge", checked[len(result):].strip(), run)
+            messages.append({"role": "tool", "tool_call_id": c["id"], "content": checked})
 
     summary = f"(step limit of {max_steps} reached without finish)"
     log("info", summary, run)

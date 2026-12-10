@@ -531,6 +531,8 @@ setup_agent_tools() {
 # Gateway proxy + agent.py + systemd unit (idempotent).
 setup_agent_runtime() {
     setup_agent_tools
+    # Never start the sandbox on host boot (agents inside still start with it).
+    "${LXC[@]}" config set "$NAME" boot.autostart false
     [[ -f "$SCRIPT_DIR/agent.py" ]] || die "agent.py not found next to $0"
     # Container's 127.0.0.1:PORT -> host's 127.0.0.1:PORT (gateway stays bound to localhost).
     if ! "${LXC[@]}" config device show "$NAME" | grep -q '^gateway:'; then

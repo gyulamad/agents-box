@@ -53,8 +53,10 @@ SYSTEM_SUFFIX = (
     "so use it to browse .onion sites (and for anonymous browsing). It is a separate "
     "browser session from agent_browser; close it when done.\n"
     "File tools: use edit_file to replace an exact string with another in a file "
-    "(old must match exactly once unless replace_all is true) instead of rewriting whole "
-    "files with the shell, and grep_files to search your local files (regex, line numbers).\n"
+    "(old must match exactly once unless replace_all is true), write_file to create a file "
+    "or overwrite it with the given content (parent directories are created), delete_file "
+    "to remove a file (or a directory with recursive), and grep_files to search your local "
+    "files (regex, line numbers). Prefer them over shell heredocs/sed/rm: no quoting needed.\n"
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
@@ -120,6 +122,23 @@ TOOLS = [
                            "new": {"type": "string", "description": "replacement text (may be empty)"},
                            "replace_all": {"type": "boolean", "description": "replace every occurrence"}},
                        "required": ["path", "old", "new"]}}},
+    {"type": "function", "function": {
+        "name": "write_file",
+        "description": "Create a file with the given content, or overwrite it if it exists. "
+                       "Missing parent directories are created.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "path": {"type": "string", "description": "file path (relative to home or absolute)"},
+                           "content": {"type": "string", "description": "full file content"}},
+                       "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "delete_file",
+        "description": "Delete a file. A directory is deleted only with recursive=true.",
+        "parameters": {"type": "object",
+                       "properties": {
+                           "path": {"type": "string", "description": "file or directory path"},
+                           "recursive": {"type": "boolean", "description": "allow deleting a directory and its contents"}},
+                       "required": ["path"]}}},
     {"type": "function", "function": {
         "name": "grep_files",
         "description": "Search local files (grep -rnE). Returns file:line:text matches.",
@@ -324,6 +343,61 @@ def run_edit(args, timeout):
                      str(args["old"]), str(args["new"]), every], timeout)
 
 
+WRITE_SCRIPT = r"""
+import os, sys
+path, content = sys.argv[1], sys.argv[2]
+if os.path.isdir(path):
+    sys.exit(f"error: {path} is a directory")
+try:
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    existed = os.path.exists(path)
+    with open(path, "w", newline="") as f:
+        f.write(content)
+except OSError as e:
+    sys.exit(f"error: cannot write {path}: {e}")
+print(f"ok: {'overwrote' if existed else 'created'} {path} ({len(content.encode())} bytes)")
+"""
+
+DELETE_SCRIPT = r"""
+import os, shutil, sys
+path, rec = sys.argv[1], sys.argv[2] == "1"
+real = os.path.realpath(path)
+if real in (os.path.realpath(os.path.expanduser("~")), "/"):
+    sys.exit("error: refusing to delete the home or root directory")
+try:
+    if os.path.islink(path) or os.path.isfile(path):
+        os.remove(path)
+    elif os.path.isdir(path):
+        if not rec:
+            sys.exit(f"error: {path} is a directory; set recursive=true to delete it")
+        shutil.rmtree(path)
+    else:
+        sys.exit(f"error: {path} does not exist")
+except OSError as e:
+    sys.exit(f"error: cannot delete {path}: {e}")
+print(f"ok: deleted {path}")
+"""
+
+
+def run_write(args, timeout):
+    path = str(args.get("path", ""))
+    if not path:
+        return "error: 'path' is required"
+    if "content" not in args:
+        return "error: 'content' is required"
+    return run_argv(["python3", "-I", "-c", WRITE_SCRIPT, path, str(args["content"])], timeout)
+
+
+def run_delete(args, timeout):
+    path = str(args.get("path", ""))
+    if not path:
+        return "error: 'path' is required"
+    rec = "1" if args.get("recursive") in (True, "true", "True", 1) else "0"
+    return run_argv(["python3", "-I", "-c", DELETE_SCRIPT, path, rec], timeout)
+
+
 def run_grep(args, timeout):
     pattern = str(args.get("pattern", ""))
     if not pattern:
@@ -406,6 +480,14 @@ def run_once(run):
             elif name == "edit_file":
                 log("tool_call", "edit_file: " + json.dumps(args, ensure_ascii=False), run)
                 result = run_edit(args, cmd_timeout)
+                log("tool_result", result, run)
+            elif name == "write_file":
+                log("tool_call", "write_file: " + json.dumps(args, ensure_ascii=False), run)
+                result = run_write(args, cmd_timeout)
+                log("tool_result", result, run)
+            elif name == "delete_file":
+                log("tool_call", "delete_file: " + json.dumps(args, ensure_ascii=False), run)
+                result = run_delete(args, cmd_timeout)
                 log("tool_result", result, run)
             elif name == "grep_files":
                 log("tool_call", "grep_files: " + json.dumps(args, ensure_ascii=False), run)

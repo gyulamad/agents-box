@@ -302,6 +302,7 @@ add_user() {
         fi
         read_prompt || return 0
         read_loop || return 0
+        read_limits || return 0
     fi
 
     local key="" want_key=""
@@ -323,7 +324,7 @@ add_user() {
 
     echo "User '$user' created."
     if [[ "$want_agent" =~ ^[Yy]$ ]]; then
-        agent_setup "$user" "$PROMPT_TEXT" "$LOOP_SECONDS"
+        agent_setup "$user" "$PROMPT_TEXT" "$LOOP_SECONDS" "$MAX_STEPS" "$CMD_TIMEOUT"
         echo "Agent started. Monitor it with: $0 logs $user"
     fi
     local ip
@@ -386,9 +387,10 @@ config_sandbox() {
         echo "3. Remove user"
         echo "4. Set agent prompt (starts the agent)"
         echo "5. Set agent loop mode"
-        echo "6. Monitor agent"
-        echo "7. Start / stop / pause / resume agent"
-        echo "8. Exit"
+        echo "6. Set agent limits (steps, command timeout)"
+        echo "7. Monitor agent"
+        echo "8. Start / stop / pause / resume agent"
+        echo "9. Exit"
         read -rp "> " choice || return 0
 
         case "$choice" in
@@ -397,9 +399,10 @@ config_sandbox() {
             3) remove_user ;;
             4) set_agent_prompt ;;
             5) set_agent_loop ;;
-            6) pick_user && monitor_agent "$PICKED" || true ;;
-            7) control_agent ;;
-            8) return 0 ;;
+            6) set_agent_limits ;;
+            7) pick_user && monitor_agent "$PICKED" || true ;;
+            8) control_agent ;;
+            9) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done
@@ -574,15 +577,17 @@ agent_restart() {
         || die "Could not start agent@$1. See: sudo lxc exec $NAME -- journalctl -u agent@$1"
 }
 
-# agent_setup <user> <prompt> <loop-seconds>
+# agent_setup <user> <prompt> <loop-seconds> <max-steps> <cmd-timeout>
 agent_setup() {
-    local user="$1" prompt="$2" loop="$3" key
+    local user="$1" prompt="$2" loop="$3" steps="$4" timeout="$5" key
     key="$(gateway_key)"
     sbx install -d -m 700 "/etc/agents/$user" "/var/log/agents/$user" "/var/lib/agents/$user"
     printf 'GATEWAY_URL=http://127.0.0.1:%s\nMODEL=%s\nAPI_KEY=%s\n' \
         "$GATEWAY_PORT" "$AGENT_MODEL" "$key" | agent_write "$user" env
     printf '%s\n' "$prompt" | agent_write "$user" prompt.txt
     printf '%s\n' "$loop" | agent_write "$user" loop
+    printf '%s\n' "$steps" | agent_write "$user" max_steps
+    printf '%s\n' "$timeout" | agent_write "$user" cmd_timeout
     agent_restart "$user"
 }
 
@@ -626,6 +631,19 @@ read_loop() {
     LOOP_SECONDS="$n"
 }
 
+# Sets MAX_STEPS and CMD_TIMEOUT.
+read_limits() {
+    local n t
+    read -rp "Max steps per run (0 = unlimited) [40]: " n || return 1
+    n="${n:-40}"
+    [[ "$n" =~ ^[0-9]+$ ]] || { echo "Enter a whole number."; return 1; }
+    read -rp "Command timeout in seconds [120]: " t || return 1
+    t="${t:-120}"
+    [[ "$t" =~ ^[0-9]+$ ]] && (( 10#$t >= 1 )) || { echo "Enter a whole number, 1 or more."; return 1; }
+    MAX_STEPS=$((10#$n))
+    CMD_TIMEOUT=$((10#$t))
+}
+
 # Sets PICKED.
 pick_user() {
     local users=() u n=0 choice
@@ -661,7 +679,8 @@ set_agent_prompt() {
         agent_restart "$user"
     else
         read_loop || return 0
-        agent_setup "$user" "$PROMPT_TEXT" "$LOOP_SECONDS"
+        read_limits || return 0
+        agent_setup "$user" "$PROMPT_TEXT" "$LOOP_SECONDS" "$MAX_STEPS" "$CMD_TIMEOUT"
     fi
     echo "Agent '$user' started with the new prompt."
 }
@@ -674,6 +693,19 @@ set_agent_loop() {
     printf '%s\n' "$LOOP_SECONDS" | agent_write "$user" loop
     agent_restart "$user"
     echo "Agent '$user' restarted (loop: ${LOOP_SECONDS}s, 0 = once)."
+}
+
+set_agent_limits() {
+    pick_user || return 0
+    local user="$PICKED"
+    agent_exists "$user" || { echo "'$user' is not an agent. Use 'Set agent prompt' first."; return 0; }
+    echo "Current: $(sbx cat "/etc/agents/$user/max_steps" 2>/dev/null || echo 40) steps (0 = unlimited)," \
+         "$(sbx cat "/etc/agents/$user/cmd_timeout" 2>/dev/null || echo 120)s command timeout"
+    read_limits || return 0
+    printf '%s\n' "$MAX_STEPS" | agent_write "$user" max_steps
+    printf '%s\n' "$CMD_TIMEOUT" | agent_write "$user" cmd_timeout
+    agent_restart "$user"
+    echo "Agent '$user' restarted (steps: $MAX_STEPS, 0 = unlimited; command timeout: ${CMD_TIMEOUT}s)."
 }
 
 # Resume frozen processes and clear the pause marker (the marker lives in /run, so a reboot clears it).

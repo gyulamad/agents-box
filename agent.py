@@ -5,6 +5,7 @@ Runs as root. The prompt, gateway key, logs and state live in root-only
 directories; only the shell tool's commands are executed as <user>.
 
   /etc/agents/<user>/{env,prompt.txt,loop}   config (loop = seconds, 0 = run once)
+  /etc/agents/<user>/{max_steps,cmd_timeout} optional limits (max_steps 0 = unlimited)
   /var/log/agents/<user>/log.jsonl           full conversation log
   /var/lib/agents/<user>/{result.md,results.log,done,runs}
 """
@@ -27,17 +28,24 @@ STATE = f"/var/lib/agents/{USER}"
 GATEWAY_URL = os.environ["GATEWAY_URL"].rstrip("/")
 MODEL = os.environ["MODEL"]
 API_KEY = os.environ["API_KEY"]
-MAX_STEPS = int(os.environ.get("MAX_STEPS", "40"))
-CMD_TIMEOUT = int(os.environ.get("CMD_TIMEOUT", "120"))
+# Defaults; per-agent overrides live in /etc/agents/<user>/{max_steps,cmd_timeout}.
+DEFAULT_MAX_STEPS = int(os.environ.get("MAX_STEPS", "40"))      # 0 = unlimited
+DEFAULT_CMD_TIMEOUT = int(os.environ.get("CMD_TIMEOUT", "120"))
 OUT_LIMIT = 4000
 
 SYSTEM_SUFFIX = (
     "\n\n---\n"
     "You are an autonomous agent running as Linux user '{user}' in a sandbox. "
     "Your home directory is {home}; work there. Use the shell tool to act "
-    "(commands are non-interactive and time out after {timeout}s). "
+    "(commands are non-interactive and are killed after {timeout}s). "
     "When the task above is complete, call the finish tool with a summary of "
     "the results. Never stop without calling finish.\n"
+    "Long-running tasks: a command that runs longer than {timeout}s is killed, so "
+    "start it in the background and poll it instead, e.g. "
+    "`nohup setsid CMD > ~/task.log 2>&1 < /dev/null &`, then check on it with "
+    "`tail ~/task.log` or `pgrep -af CMD` (a `sleep N` between checks must stay "
+    "under {timeout}s). Background tasks stop when you stop. "
+    "Step limit per run: {steps}.\n"
     "Available: curl, git, python3/pip, node/npm, playwright (python), "
     "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
     "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
@@ -80,6 +88,15 @@ def log(event, content, run=None):
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
 
+def conf_int(name, default, minimum):
+    """Integer setting from /etc/agents/<user>/<name>, else the default."""
+    try:
+        v = int(read(f"{CONF}/{name}", "").strip())
+    except ValueError:
+        return default
+    return v if v >= minimum else default
+
+
 def loop_seconds():
     try:
         return max(0, int(read(f"{CONF}/loop", "0").strip() or 0))
@@ -105,7 +122,7 @@ def llm(messages, run):
     raise RuntimeError("gateway unavailable")
 
 
-def run_shell(cmd):
+def run_shell(cmd, timeout):
     pw = pwd.getpwnam(USER)
     groups = os.getgrouplist(USER, pw.pw_gid)
 
@@ -124,12 +141,12 @@ def run_shell(cmd):
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        out, _ = p.communicate(timeout=CMD_TIMEOUT)
+        out, _ = p.communicate(timeout=timeout)
         note = ""
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         out, _ = p.communicate()
-        note = f"\n[killed: timeout after {CMD_TIMEOUT}s]"
+        note = f"\n[killed: timeout after {timeout}s]"
     text = out.decode(errors="replace")
     if len(text) > OUT_LIMIT:
         text = text[:OUT_LIMIT] + f"\n[truncated {len(text) - OUT_LIMIT} chars]"
@@ -142,12 +159,17 @@ def run_once(run):
     if not prompt:
         raise RuntimeError("prompt is empty")
     home = pwd.getpwnam(USER).pw_dir
-    system = prompt + SYSTEM_SUFFIX.format(user=USER, home=home, timeout=CMD_TIMEOUT)
+    max_steps = conf_int("max_steps", DEFAULT_MAX_STEPS, 0)      # 0 = unlimited
+    cmd_timeout = conf_int("cmd_timeout", DEFAULT_CMD_TIMEOUT, 1)
+    system = prompt + SYSTEM_SUFFIX.format(user=USER, home=home, timeout=cmd_timeout,
+                                           steps=max_steps or "unlimited")
     messages = [{"role": "system", "content": system},
                 {"role": "user", "content": "Start the task now. Call finish when done."}]
     log("system", system, run)
 
-    for _ in range(MAX_STEPS):
+    step = 0
+    while not max_steps or step < max_steps:
+        step += 1
         msg = llm(messages, run)
         content = msg.get("content") or ""
         calls = msg.get("tool_calls") or []
@@ -177,14 +199,14 @@ def run_once(run):
             if name == "shell":
                 cmd = str(args.get("cmd", ""))
                 log("tool_call", cmd, run)
-                result = run_shell(cmd)
+                result = run_shell(cmd, cmd_timeout)
                 log("tool_result", result, run)
             else:
                 result = f"unknown tool: {name}"
                 log("error", result, run)
             messages.append({"role": "tool", "tool_call_id": c["id"], "content": result})
 
-    summary = f"(step limit of {MAX_STEPS} reached without finish)"
+    summary = f"(step limit of {max_steps} reached without finish)"
     log("info", summary, run)
     return "max_steps", summary
 

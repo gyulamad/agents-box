@@ -3,6 +3,6 @@
 set -Eeuo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 ./sandbox.sh stop
-./kanban-gateway.sh stop
+if ./kanban-gateway.sh installed; then ./kanban-gateway.sh stop; fi
 ./searxng-gateway.sh stop
 ./litellm-gateway.sh stop

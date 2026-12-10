@@ -53,10 +53,18 @@ apache_reload() {
     if svc_active apache2; then as_root systemctl reload apache2; else as_root systemctl start apache2; fi
 }
 
+# Installed by this script, or set up separately (a /var/www/kanban dir or an
+# Apache config mentioning kanban).
+is_installed() {
+    [[ -f "$STATE_FILE" ]] && return 0
+    pkg_installed apache2 || return 1
+    [[ -d "$WEB_DIR" ]] || grep -rqsi kanban /etc/apache2/sites-available /etc/apache2/conf-available
+}
+
 check_installation() {
     if [[ ! -f "$STATE_FILE" ]]; then
         # Board set up outside this script: adopt the existing Apache.
-        pkg_installed apache2 || die "Kanban gateway is not installed. Run: $0 install"
+        is_installed || die "Kanban gateway is not installed. Run: $0 install"
         mkdir -p "$INSTALL_DIR"
         printf 'apache_ours=1\ndb_ours=1\n' > "$STATE_FILE"
         echo "Adopted existing Apache setup (stop/start will manage Apache and the database)."
@@ -336,9 +344,10 @@ case "${1:-}" in
     start)     start_gateway ;;
     stop)      stop_gateway ;;
     status)    show_status ;;
+    installed) is_installed ;;
     uninstall) uninstall_gateway ;;
     *)
-        echo "Usage: $0 {install|config|start|stop|status|uninstall}"
+        echo "Usage: $0 {install|config|start|stop|status|installed|uninstall}"
         exit 1
         ;;
 esac

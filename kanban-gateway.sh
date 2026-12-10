@@ -54,22 +54,31 @@ apache_reload() {
 }
 
 check_installation() {
-    [[ -f "$STATE_FILE" ]] || die "Kanban gateway is not installed. Run: $0 install"
-    [[ -f "$CONF_FILE" ]] || die "Apache config is missing. Run: $0 install"
+    if [[ ! -f "$STATE_FILE" ]]; then
+        # Board set up outside this script: adopt the existing Apache.
+        pkg_installed apache2 || die "Kanban gateway is not installed. Run: $0 install"
+        mkdir -p "$INSTALL_DIR"
+        printf 'apache_ours=1\ndb_ours=1\n' > "$STATE_FILE"
+        echo "Adopted existing Apache setup (stop/start will manage Apache and the database)."
+    fi
     # shellcheck disable=SC1090
     source "$STATE_FILE"
 }
 
-is_board_installed() { [[ -f "$WEB_DIR/config.php" ]]; }
+has_conf() { [[ -f "$CONF_FILE" ]]; }
+
+is_board_installed() {
+    [[ -f "$WEB_DIR/config.php" ]] || curl -fsS -o /dev/null "$URL/?page=login" 2>/dev/null
+}
 
 load_db_env() {
-    [[ -f "$DB_ENV" ]] || die "Database credentials are missing. Run: $0 install"
+    [[ -f "$DB_ENV" ]] || return 1
     # shellcheck disable=SC1090
     source "$DB_ENV"
 }
 
 show_db() {
-    load_db_env
+    load_db_env || { echo "No credentials stored by this script (the board was set up separately)."; return 0; }
     echo "  Database host:     localhost"
     echo "  Database name:     $DB_NAME"
     echo "  Database user:     $DB_USER"
@@ -88,7 +97,7 @@ setup_database() {
             printf 'DB_PASS=%s\n' "$(openssl rand -hex 12)" > "$DB_ENV"
         )
     fi
-    load_db_env
+    load_db_env || die "Could not read $DB_ENV."
     as_root mysql <<SQL || die "Could not run SQL as the database admin. Create database '$DB_NAME' and user '$DB_USER' manually."
 CREATE DATABASE IF NOT EXISTS \`$DB_NAME\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 CREATE USER IF NOT EXISTS '$DB_USER'@'localhost' IDENTIFIED BY '$DB_PASS';
@@ -127,7 +136,16 @@ install_gateway() {
     [[ "$apache_ours" == 1 ]] && as_root systemctl disable apache2 >/dev/null 2>&1 || true
     [[ "$db_ours" == 1 ]] && as_root systemctl disable "$(db_service)" >/dev/null 2>&1 || true
 
+    # An existing /kanban site that is not ours is left alone.
+    local code own_site=1
+    code="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1/kanban/ || true)"
+    if [[ ! -f "$CONF_FILE" && "$code" != 404 && "$code" != 000 ]]; then
+        own_site=0
+        echo "$URL/ already responds (HTTP $code); keeping the existing site."
+    fi
+
     # Web root: only the installers; install.php fetches the application itself.
+    [[ "$own_site" == 1 ]] || { setup_database; echo; echo "Kanban gateway installed."; return; }
     as_root install -d -o www-data -g www-data -m 755 "$WEB_DIR"
     if ! is_board_installed && [[ ! -f "$WEB_DIR/install.php" ]]; then
         local f tmp
@@ -181,7 +199,7 @@ CONF
 start_gateway() {
     check_installation
     svc_start "$(db_service)"
-    as_root a2enconf "$CONF_NAME" >/dev/null
+    ! has_conf || as_root a2enconf "$CONF_NAME" >/dev/null
     apache_reload
     echo "Task Board is running at $URL/"
 }
@@ -189,7 +207,7 @@ start_gateway() {
 stop_gateway() {
     check_installation
     # Hide the site; stop services only if this script installed them.
-    as_root a2disconf "$CONF_NAME" >/dev/null 2>&1 || true
+    ! has_conf || as_root a2disconf "$CONF_NAME" >/dev/null 2>&1 || true
     if svc_active apache2; then
         if [[ "$apache_ours" == 1 ]]; then as_root systemctl stop apache2; else as_root systemctl reload apache2; fi
     fi
@@ -203,7 +221,7 @@ show_status() {
     check_installation
     echo "Apache:     $(svc_active apache2 && echo running || echo stopped)"
     echo "Database:   $(svc_active "$(db_service)" && echo running || echo stopped)"
-    echo "Site:       $([[ -e /etc/apache2/conf-enabled/$CONF_NAME.conf ]] && echo enabled || echo disabled) ($URL/)"
+    echo "Site:       $URL/ ($(has_conf && { [[ -e /etc/apache2/conf-enabled/$CONF_NAME.conf ]] && echo enabled || echo disabled; } || echo "existing setup"))"
     echo "Board:      $(is_board_installed && echo installed || echo "not set up - open $URL/install.php")"
     echo "Autostart:  $(autostart_state)"
 }

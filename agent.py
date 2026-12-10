@@ -37,7 +37,11 @@ SYSTEM_SUFFIX = (
     "Your home directory is {home}; work there. Use the shell tool to act "
     "(commands are non-interactive and time out after {timeout}s). "
     "When the task above is complete, call the finish tool with a summary of "
-    "the results. Never stop without calling finish."
+    "the results. Never stop without calling finish.\n"
+    "Available: curl, git, python3/pip, node/npm, playwright (python), "
+    "agent-browser, chromium, tor (SOCKS5 at 127.0.0.1:9050; use "
+    "curl --socks5-hostname, torsocks, or Chromium --proxy-server=$TOR_SOCKS "
+    "to reach .onion sites)."
 )
 
 TOOLS = [
@@ -109,7 +113,10 @@ def run_shell(cmd):
         os.setuid(pw.pw_uid)
 
     env = {"HOME": pw.pw_dir, "USER": USER, "LOGNAME": USER, "SHELL": "/bin/bash",
-           "LANG": "C.UTF-8", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"}
+           "LANG": "C.UTF-8",
+           "PLAYWRIGHT_BROWSERS_PATH": "/opt/playwright",
+           "AGENT_BROWSER_EXECUTABLE_PATH": "/usr/local/bin/chromium",
+           "TOR_SOCKS": "socks5h://127.0.0.1:9050", "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin"}
     p = subprocess.Popen(["bash", "-c", cmd], cwd=pw.pw_dir, env=env, preexec_fn=demote,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, start_new_session=True)

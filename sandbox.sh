@@ -442,8 +442,58 @@ for line in sys.stdin:
 EOF
 )"
 
+# Tools for agents (idempotent; re-checked on every install/start/agent restart).
+# Bump AGENT_TOOLS_VERSION to force a reinstall.
+AGENT_TOOLS_SCRIPT="$(cat <<'EOF'
+set -Eeuo pipefail
+export DEBIAN_FRONTEND=noninteractive
+VERSION=1
+STAMP=/var/lib/agents-tools.version
+export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+
+healthy() {
+    [[ "$(cat "$STAMP" 2>/dev/null)" == "$VERSION" ]] \
+        && command -v tor torsocks curl git node npm pip3 agent-browser playwright >/dev/null 2>&1 \
+        && [[ -x /usr/local/bin/chromium ]]
+}
+
+if ! healthy; then
+    apt-get update
+    apt-get install -y --no-install-recommends \
+        ca-certificates curl wget git jq ripgrep unzip xz-utils build-essential \
+        netcat-openbsd dnsutils socat \
+        python3 python3-pip python3-venv nodejs npm \
+        tor torsocks proxychains4
+    pip3 install --break-system-packages --upgrade playwright
+    playwright install --with-deps chromium
+    chmod -R a+rX /opt/playwright
+    npm install -g agent-browser
+    chrome="$(find /opt/playwright -path '*chromium-*' -type f -name chrome | head -n1)"
+    [[ -n "$chrome" ]] || { echo "Chromium not found after install" >&2; exit 1; }
+    # Wrapper: Chromium's own sandbox does not work inside an LXC container.
+    printf '#!/bin/sh\nexec "%s" --no-sandbox "$@"\n' "$chrome" > /usr/local/bin/chromium
+    chmod 755 /usr/local/bin/chromium
+    cat > /etc/profile.d/agent-tools.sh <<'ENV'
+export PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
+export AGENT_BROWSER_EXECUTABLE_PATH=/usr/local/bin/chromium
+export TOR_SOCKS=socks5h://127.0.0.1:9050
+ENV
+    mkdir -p /var/lib
+    echo "$VERSION" > "$STAMP"
+fi
+systemctl enable --now tor >/dev/null 2>&1 || true
+EOF
+)"
+
+setup_agent_tools() {
+    echo "Checking agent tools (tor, browsers, playwright, python, node)..."
+    sbx bash -s <<< "$AGENT_TOOLS_SCRIPT" \
+        || echo "Warning: could not set up agent tools (needs network in the sandbox). Retry: $0 start" >&2
+}
+
 # Gateway proxy + agent.py + systemd unit (idempotent).
 setup_agent_runtime() {
+    setup_agent_tools
     [[ -f "$SCRIPT_DIR/agent.py" ]] || die "agent.py not found next to $0"
     # Container's 127.0.0.1:PORT -> host's 127.0.0.1:PORT (gateway stays bound to localhost).
     if ! "${LXC[@]}" config device show "$NAME" | grep -q '^gateway:'; then

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Start the LLM gateway, the search gateway, then the sandbox.
+# Start the LLM, search and kanban gateways, then the sandbox.
 set -Eeuo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 ./litellm-gateway.sh start
 ./searxng-gateway.sh start
+./kanban-gateway.sh start
 ./sandbox.sh start

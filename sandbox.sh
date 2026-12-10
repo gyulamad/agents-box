@@ -15,6 +15,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GATEWAY_ENV="$HOME/litellm-gateway/.env"
 GATEWAY_PORT="4000"
 SEARXNG_PORT="8888"
+KANBAN_PORT="80"
 AGENT_MODEL="free-smart"
 
 export PATH="$PATH:/snap/bin"
@@ -560,6 +561,11 @@ setup_agent_runtime() {
         "${LXC[@]}" config device add "$NAME" searxng proxy bind=instance \
             listen="tcp:127.0.0.1:$SEARXNG_PORT" connect="tcp:127.0.0.1:$SEARXNG_PORT"
     fi
+    # Same for the host's Task Board (kanban-gateway.sh, http://127.0.0.1/kanban).
+    if ! "${LXC[@]}" config device show "$NAME" | grep -q '^kanban:'; then
+        "${LXC[@]}" config device add "$NAME" kanban proxy bind=instance \
+            listen="tcp:127.0.0.1:$KANBAN_PORT" connect="tcp:127.0.0.1:$KANBAN_PORT"
+    fi
     "${LXC[@]}" file push "$SCRIPT_DIR/agent.py" "$NAME/opt/agent/agent.py" \
         --create-dirs --uid 0 --gid 0 --mode 0755
     sbx sh -c 'cat > /etc/systemd/system/agent@.service' <<< "$AGENT_UNIT"
@@ -882,8 +888,8 @@ forward_port() {
     fi
     valid_port "$port" || die "Invalid port '$port'."
     port=$((10#$port))
-    if [[ "$port" == "$GATEWAY_PORT" || "$port" == "$SEARXNG_PORT" ]]; then
-        die "Port $port is already used for the LiteLLM/SearXNG gateways."
+    if [[ "$port" == "$GATEWAY_PORT" || "$port" == "$SEARXNG_PORT" || "$port" == "$KANBAN_PORT" ]]; then
+        die "Port $port is already used for the LiteLLM/SearXNG/Kanban gateways."
     fi
     if forward_exists "$port"; then
         echo "Port $port is already forwarded."

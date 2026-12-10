@@ -7,14 +7,16 @@ while true; do
     echo "=== Configuration ==="
     echo "1. LLM gateway"
     echo "2. Search gateway"
-    echo "3. Sandbox"
-    echo "4. Exit"
+    echo "3. Kanban gateway"
+    echo "4. Sandbox"
+    echo "5. Exit"
     read -rp "> " choice || exit 0
     case "$choice" in
         1) ./litellm-gateway.sh config || true ;;
         2) ./searxng-gateway.sh config || true ;;
-        3) ./sandbox.sh config || true ;;
-        4) exit 0 ;;
+        3) ./kanban-gateway.sh config || true ;;
+        4) ./sandbox.sh config || true ;;
+        5) exit 0 ;;
         *) echo "Invalid choice." ;;
     esac
 done

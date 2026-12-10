@@ -135,6 +135,12 @@ write_config() {
             echo "model_list: []"
         fi
         echo
+        echo "router_settings:"
+        echo "  routing_strategy: simple-shuffle"
+        echo "  num_retries: 5"
+        echo "  cooldown_time: 60"
+        echo "  enable_weighted_failover: true"
+        echo
         echo "general_settings:"
         echo "  master_key: os.environ/LITELLM_MASTER_KEY"
     } > "$CONFIG_FILE"

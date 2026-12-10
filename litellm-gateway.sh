@@ -75,17 +75,61 @@ mask_key() {
     fi
 }
 
+# Env var holding the key with id $2 of provider $1. The "legacy" id is the
+# pre-multi-key variable (e.g. GROQ_API_KEY); other ids are GROQ_API_KEY_k1, _k2, ...
+key_env() {
+    local base
+    base="$(provider_env "$1")"
+    if [[ "$2" == legacy ]]; then echo "$base"; else echo "${base}_$2"; fi
+}
+
+# providers.list line format: "<provider> <key-id> <model>", one line per key+model.
+# Convert old "<provider> <model>" lines to "<provider> legacy <model>" (no re-entry needed).
+migrate_providers() {
+    [[ -s "$PROVIDERS_FILE" ]] || return 0
+    awk 'NF==2{f=1} END{exit !f}' "$PROVIDERS_FILE" || return 0
+    local tmp
+    tmp="$(mktemp)"
+    awk 'NF==2{print $1, "legacy", $2; next} NF{print}' "$PROVIDERS_FILE" > "$tmp"
+    cat "$tmp" > "$PROVIDERS_FILE"
+    rm -f "$tmp"
+}
+
+next_key_id() {
+    local n=1
+    while grep -q "^$1 k$n " "$PROVIDERS_FILE" 2>/dev/null; do n=$((n + 1)); done
+    echo "k$n"
+}
+
+# Offer a gateway restart (config changes only apply after one).
+offer_restart() {
+    if is_running; then
+        local r
+        read -rp "Restart gateway now to apply changes? [y/N]: " r || return 0
+        if [[ "$r" =~ ^[Yy]$ ]]; then
+            stop_gateway
+            ( start_gateway ) || true
+        else
+            echo "Changes apply after the next gateway restart."
+        fi
+    else
+        echo "Gateway is not running; changes apply on next start."
+    fi
+}
+
 # Regenerate config.yaml from providers.list
 write_config() {
+    migrate_providers
     {
         if [[ -s "$PROVIDERS_FILE" ]]; then
             echo "model_list:"
-            local p m
-            while read -r p m; do
+            local p id m
+            while read -r p id m; do
+                [[ -n "$m" ]] || continue
                 echo "  - model_name: free-smart"
                 echo "    litellm_params:"
                 echo "      model: $p/$m"
-                echo "      api_key: os.environ/$(provider_env "$p")"
+                echo "      api_key: os.environ/$(key_env "$p" "$id")"
             done < "$PROVIDERS_FILE"
         else
             echo "model_list: []"
@@ -205,12 +249,14 @@ list_apis() {
         echo "No APIs configured."
         return
     fi
-    local p m n=0
-    while read -r p m; do
-        n=$((n + 1))
-        echo "$n. $(provider_label "$p")"
-        echo "   Model:   $m"
-        echo "   API key: $(mask_key "$(get_env_value "$(provider_env "$p")")")"
+    local p id m n=0 last=""
+    while read -r p id m; do
+        if [[ "$p $id" != "$last" ]]; then
+            n=$((n + 1))
+            last="$p $id"
+            echo "$n. $(provider_label "$p")  API key: $(mask_key "$(get_env_value "$(key_env "$p" "$id")")")"
+        fi
+        echo "   Model: $m"
     done < "$PROVIDERS_FILE"
 }
 
@@ -256,25 +302,47 @@ add_api() {
     done
     echo "0. Cancel"
 
-    read -rp "Select model: " choice
-    [[ "$choice" == "0" ]] && return
-    if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#models[@]} )); then
-        echo "Invalid choice."
-        return
-    fi
-    local model="${models[$((choice - 1))]}"
-    valid_model_id "$model" || { echo "Unsupported model ID: $model"; return; }
+    local sel picked=() n
+    read -rp "Select models (numbers separated by spaces): " sel
+    [[ "$sel" == "0" ]] && return
+    for n in $sel; do
+        if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > ${#models[@]} )); then
+            echo "Invalid choice: $n"
+            return
+        fi
+        valid_model_id "${models[$((n - 1))]}" || { echo "Unsupported model ID: ${models[$((n - 1))]}"; return; }
+        picked+=("${models[$((n - 1))]}")
+    done
+    (( ${#picked[@]} > 0 )) || { echo "No models selected."; return; }
 
-    set_env_value "$(provider_env "$provider")" "$key"
-    local tmp
+    # Same key already stored for this provider? Update its models instead of adding a second entry.
+    local id="" p kid
+    while read -r p kid _; do
+        [[ "$p" == "$provider" ]] || continue
+        if [[ "$(get_env_value "$(key_env "$provider" "$kid")")" == "$key" ]]; then
+            id="$kid"
+            break
+        fi
+    done < "$PROVIDERS_FILE"
+    if [[ -n "$id" ]]; then
+        echo "This key is already configured; updating its models."
+    else
+        id="$(next_key_id "$provider")"
+    fi
+
+    set_env_value "$(key_env "$provider" "$id")" "$key"
+    local tmp m
     tmp="$(mktemp)"
-    grep -v "^$provider " "$PROVIDERS_FILE" > "$tmp" || true
-    echo "$provider $model" >> "$tmp"
+    grep -v "^$provider $id " "$PROVIDERS_FILE" > "$tmp" || true
+    for m in $(printf '%s\n' "${picked[@]}" | sort -u); do
+        echo "$provider $id $m" >> "$tmp"
+    done
     cat "$tmp" > "$PROVIDERS_FILE"
     rm -f "$tmp"
     write_config
 
-    echo "Saved: $(provider_label "$provider") -> $model"
+    echo "Saved: $(provider_label "$provider") key $(mask_key "$key") -> ${picked[*]}"
+    offer_restart
 }
 
 remove_api() {
@@ -285,13 +353,14 @@ remove_api() {
     fi
 
     echo
-    echo "Select API to remove:"
-    local providers=() p m n=0
-    while read -r p m; do
-        providers+=("$p")
+    echo "Select API key to remove:"
+    local ps=() ids=() p id n=0
+    while read -r p id; do
+        ps+=("$p")
+        ids+=("$id")
         n=$((n + 1))
-        echo "$n. $(provider_label "$p") ($m)"
-    done < "$PROVIDERS_FILE"
+        echo "$n. $(provider_label "$p")  API key: $(mask_key "$(get_env_value "$(key_env "$p" "$id")")")  ($(grep -c "^$p $id " "$PROVIDERS_FILE") models)"
+    done < <(awk 'NF>=3 && !s[$1" "$2]++ {print $1, $2}' "$PROVIDERS_FILE")
     echo "0. Cancel"
 
     local choice
@@ -301,24 +370,25 @@ remove_api() {
         echo "Invalid choice."
         return
     fi
-    local provider="${providers[$((choice - 1))]}"
+    local provider="${ps[$((choice - 1))]}" kid="${ids[$((choice - 1))]}"
 
     local confirm
-    read -rp "Remove $(provider_label "$provider")? [y/N]: " confirm
+    read -rp "Remove this $(provider_label "$provider") key and all its models? [y/N]: " confirm
     if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
         echo "Cancelled."
         return
     fi
 
-    unset_env_value "$(provider_env "$provider")"
+    unset_env_value "$(key_env "$provider" "$kid")"
     local tmp
     tmp="$(mktemp)"
-    grep -v "^$provider " "$PROVIDERS_FILE" > "$tmp" || true
+    grep -v "^$provider $kid " "$PROVIDERS_FILE" > "$tmp" || true
     cat "$tmp" > "$PROVIDERS_FILE"
     rm -f "$tmp"
     write_config
 
-    echo "Removed $(provider_label "$provider")."
+    echo "Removed $(provider_label "$provider") key."
+    offer_restart
 }
 
 # ---------------------------------------------------------------- autostart
@@ -351,6 +421,7 @@ toggle_autostart() {
 config_gateway() {
     check_installation
     [[ -f "$PROVIDERS_FILE" ]] || : > "$PROVIDERS_FILE"
+    migrate_providers
 
     local choice
     while true; do

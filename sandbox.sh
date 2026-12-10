@@ -373,6 +373,19 @@ remove_user() {
     echo "Removed '$user'."
 }
 
+autostart_state() {
+    [[ "$("${LXC[@]}" config get "$NAME" boot.autostart)" == "true" ]] && echo on || echo off
+}
+
+toggle_autostart() {
+    if [[ "$(autostart_state)" == on ]]; then
+        "${LXC[@]}" config set "$NAME" boot.autostart false
+    else
+        "${LXC[@]}" config set "$NAME" boot.autostart true
+    fi
+    echo "Sandbox autostart on host boot: $(autostart_state)"
+}
+
 config_sandbox() {
     check_installation
     container_running || die "Sandbox '$NAME' is not running. Run: $0 start"
@@ -390,7 +403,8 @@ config_sandbox() {
         echo "6. Set agent limits (steps, command timeout)"
         echo "7. Monitor agent"
         echo "8. Start / stop / pause / resume agent"
-        echo "9. Exit"
+        echo "9. Sandbox autostart on host boot (now: $(autostart_state))"
+        echo "10. Exit"
         read -rp "> " choice || return 0
 
         case "$choice" in
@@ -402,7 +416,8 @@ config_sandbox() {
             6) set_agent_limits ;;
             7) pick_user && monitor_agent "$PICKED" || true ;;
             8) control_agent ;;
-            9) return 0 ;;
+            9) toggle_autostart ;;
+            10) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done
@@ -531,8 +546,9 @@ setup_agent_tools() {
 # Gateway proxy + agent.py + systemd unit (idempotent).
 setup_agent_runtime() {
     setup_agent_tools
-    # Never start the sandbox on host boot (agents inside still start with it).
-    "${LXC[@]}" config set "$NAME" boot.autostart false
+    # Default: do not start the sandbox on host boot (change in: config -> autostart).
+    [[ -n "$("${LXC[@]}" config get "$NAME" boot.autostart)" ]] \
+        || "${LXC[@]}" config set "$NAME" boot.autostart false
     [[ -f "$SCRIPT_DIR/agent.py" ]] || die "agent.py not found next to $0"
     # Container's 127.0.0.1:PORT -> host's 127.0.0.1:PORT (gateway stays bound to localhost).
     if ! "${LXC[@]}" config device show "$NAME" | grep -q '^gateway:'; then

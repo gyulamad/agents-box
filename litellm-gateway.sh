@@ -27,6 +27,8 @@ valid_model_id() {
 }
 
 PROVIDERS_FILE="$INSTALL_DIR/providers.list"
+# One "<provider> <key-id>" line per disabled API key (kept in providers.list, left out of config.yaml).
+DISABLED_FILE="$INSTALL_DIR/disabled.list"
 PROVIDER_IDS=(groq gemini openrouter)
 
 provider_label() {
@@ -95,6 +97,10 @@ migrate_providers() {
     rm -f "$tmp"
 }
 
+is_disabled() {
+    grep -qxF "$1 $2" "$DISABLED_FILE" 2>/dev/null
+}
+
 next_key_id() {
     local n=1
     while grep -q "^$1 k$n " "$PROVIDERS_FILE" 2>/dev/null; do n=$((n + 1)); done
@@ -121,16 +127,21 @@ offer_restart() {
 write_config() {
     migrate_providers
     {
+        local p id m entries=""
         if [[ -s "$PROVIDERS_FILE" ]]; then
-            echo "model_list:"
-            local p id m
             while read -r p id m; do
                 [[ -n "$m" ]] || continue
-                echo "  - model_name: free-smart"
-                echo "    litellm_params:"
-                echo "      model: $p/$m"
-                echo "      api_key: os.environ/$(key_env "$p" "$id")"
+                ! is_disabled "$p" "$id" || continue
+                entries+="  - model_name: free-smart
+    litellm_params:
+      model: $p/$m
+      api_key: os.environ/$(key_env "$p" "$id")
+"
             done < "$PROVIDERS_FILE"
+        fi
+        if [[ -n "$entries" ]]; then
+            echo "model_list:"
+            printf '%s' "$entries"
         else
             echo "model_list: []"
         fi
@@ -276,10 +287,68 @@ list_apis() {
         if [[ "$p $id" != "$last" ]]; then
             n=$((n + 1))
             last="$p $id"
-            echo "$n. $(provider_label "$p")  API key: $(mask_key "$(get_env_value "$(key_env "$p" "$id")")")"
+            echo "$n. $(provider_label "$p")  API key: $(mask_key "$(get_env_value "$(key_env "$p" "$id")")")$(is_disabled "$p" "$id" && echo "  [disabled]" || true)"
         fi
         echo "   Model: $m"
     done < "$PROVIDERS_FILE"
+}
+
+# Let the user pick models for provider $1 using key $2. Result in PICKED[]; returns 1 if nothing was picked.
+pick_models() {
+    local provider="$1" key="$2" i
+    echo "Fetching available free models with tool-call support..."
+    local models_out
+    if ! models_out="$(API_KEY="$key" fetch_models "$provider")"; then
+        echo "Failed to fetch models (check the API key and network)."
+        return 1
+    fi
+    if [[ -z "$models_out" ]]; then
+        echo "No free models with tool-call support found."
+        return 1
+    fi
+    local models=() details=() line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        models+=("${line%%$'\t'*}")
+        details+=("${line#*$'\t'}")
+    done <<< "$models_out"
+
+    echo
+    for i in "${!models[@]}"; do
+        if [[ -n "${details[$i]}" && "${details[$i]}" != "${models[$i]}" ]]; then
+            echo "$((i + 1)). ${models[$i]}  (${details[$i]})"
+        else
+            echo "$((i + 1)). ${models[$i]}"
+        fi
+    done
+    echo "0. Cancel"
+
+    local sel picked=() n
+    read -rp "Select models (numbers separated by spaces): " sel
+    [[ "$sel" == "0" ]] && return 1
+    for n in $sel; do
+        if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > ${#models[@]} )); then
+            echo "Invalid choice: $n"
+            return 1
+        fi
+        valid_model_id "${models[$((n - 1))]}" || { echo "Unsupported model ID: ${models[$((n - 1))]}"; return 1; }
+        picked+=("${models[$((n - 1))]}")
+    done
+    (( ${#picked[@]} > 0 )) || { echo "No models selected."; return 1; }
+    PICKED=("${picked[@]}")
+    return 0
+}
+
+# Replace the model lines of key $2 of provider $1 with PICKED[].
+save_models() {
+    local tmp m
+    tmp="$(mktemp)"
+    grep -v "^$1 $2 " "$PROVIDERS_FILE" > "$tmp" || true
+    for m in $(printf '%s\n' "${PICKED[@]}" | sort -u); do
+        echo "$1 $2 $m" >> "$tmp"
+    done
+    cat "$tmp" > "$PROVIDERS_FILE"
+    rm -f "$tmp"
 }
 
 add_api() {
@@ -305,45 +374,7 @@ add_api() {
     echo
     [[ -n "$key" ]] || { echo "API key cannot be empty."; return; }
 
-    echo "Fetching available free models with tool-call support..."
-    local models_out
-    if ! models_out="$(API_KEY="$key" fetch_models "$provider")"; then
-        echo "Failed to fetch models (check the API key and network)."
-        return
-    fi
-    if [[ -z "$models_out" ]]; then
-        echo "No free models with tool-call support found."
-        return
-    fi
-    local models=() details=() line
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        models+=("${line%%$'\t'*}")
-        details+=("${line#*$'\t'}")
-    done <<< "$models_out"
-
-    echo
-    for i in "${!models[@]}"; do
-        if [[ -n "${details[$i]}" && "${details[$i]}" != "${models[$i]}" ]]; then
-            echo "$((i + 1)). ${models[$i]}  (${details[$i]})"
-        else
-            echo "$((i + 1)). ${models[$i]}"
-        fi
-    done
-    echo "0. Cancel"
-
-    local sel picked=() n
-    read -rp "Select models (numbers separated by spaces): " sel
-    [[ "$sel" == "0" ]] && return
-    for n in $sel; do
-        if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > ${#models[@]} )); then
-            echo "Invalid choice: $n"
-            return
-        fi
-        valid_model_id "${models[$((n - 1))]}" || { echo "Unsupported model ID: ${models[$((n - 1))]}"; return; }
-        picked+=("${models[$((n - 1))]}")
-    done
-    (( ${#picked[@]} > 0 )) || { echo "No models selected."; return; }
+    pick_models "$provider" "$key" || return
 
     # Same key already stored for this provider? Update its models instead of adding a second entry.
     local id="" p kid
@@ -361,46 +392,91 @@ add_api() {
     fi
 
     set_env_value "$(key_env "$provider" "$id")" "$key"
-    local tmp m
-    tmp="$(mktemp)"
-    grep -v "^$provider $id " "$PROVIDERS_FILE" > "$tmp" || true
-    for m in $(printf '%s\n' "${picked[@]}" | sort -u); do
-        echo "$provider $id $m" >> "$tmp"
-    done
-    cat "$tmp" > "$PROVIDERS_FILE"
-    rm -f "$tmp"
+    save_models "$provider" "$id"
     write_config
 
-    echo "Saved: $(provider_label "$provider") key $(mask_key "$key") -> ${picked[*]}"
+    echo "Saved: $(provider_label "$provider") key $(mask_key "$key") -> ${PICKED[*]}"
     offer_restart
 }
 
-remove_api() {
+# Prompt for a configured API key; sets SEL_P / SEL_ID. $1 = prompt text. Returns 1 on cancel.
+select_key() {
     if [[ ! -s "$PROVIDERS_FILE" ]]; then
         echo
         echo "No APIs configured."
-        return
+        return 1
     fi
 
     echo
-    echo "Select API key to remove:"
-    local ps=() ids=() p id n=0
+    echo "$1"
+    local ps=() ids=() p id n=0 st choice
     while read -r p id; do
         ps+=("$p")
         ids+=("$id")
         n=$((n + 1))
-        echo "$n. $(provider_label "$p")  API key: $(mask_key "$(get_env_value "$(key_env "$p" "$id")")")  ($(grep -c "^$p $id " "$PROVIDERS_FILE") models)"
+        st=""
+        if is_disabled "$p" "$id"; then st="  [disabled]"; fi
+        echo "$n. $(provider_label "$p")  API key: $(mask_key "$(get_env_value "$(key_env "$p" "$id")")")  ($(grep -c "^$p $id " "$PROVIDERS_FILE") models)$st"
     done < <(awk 'NF>=3 && !s[$1" "$2]++ {print $1, $2}' "$PROVIDERS_FILE")
     echo "0. Cancel"
 
-    local choice
-    read -rp "> " choice
-    [[ "$choice" == "0" ]] && return
+    read -rp "> " choice || return 1
+    [[ "$choice" == "0" ]] && return 1
     if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > n )); then
         echo "Invalid choice."
-        return
+        return 1
     fi
-    local provider="${ps[$((choice - 1))]}" kid="${ids[$((choice - 1))]}"
+    SEL_P="${ps[$((choice - 1))]}"
+    SEL_ID="${ids[$((choice - 1))]}"
+}
+
+modify_api() {
+    select_key "Select API key to modify:" || return
+    local provider="$SEL_P" kid="$SEL_ID" choice key
+    echo
+    echo "1. Change API key"
+    echo "2. Change models"
+    echo "0. Cancel"
+    read -rp "> " choice || return 0
+    case "$choice" in
+        1)
+            read -rsp "New $(provider_label "$provider") API key: " key
+            echo
+            [[ -n "$key" ]] || { echo "API key cannot be empty."; return; }
+            set_env_value "$(key_env "$provider" "$kid")" "$key"
+            echo "API key updated."
+            ;;
+        2)
+            pick_models "$provider" "$(get_env_value "$(key_env "$provider" "$kid")")" || return
+            save_models "$provider" "$kid"
+            write_config
+            echo "Models updated: ${PICKED[*]}"
+            ;;
+        *) return ;;
+    esac
+    offer_restart
+}
+
+toggle_api() {
+    select_key "Select API key to enable/disable:" || return
+    local tmp
+    if is_disabled "$SEL_P" "$SEL_ID"; then
+        tmp="$(mktemp)"
+        grep -vxF "$SEL_P $SEL_ID" "$DISABLED_FILE" > "$tmp" || true
+        cat "$tmp" > "$DISABLED_FILE"
+        rm -f "$tmp"
+        echo "Enabled."
+    else
+        echo "$SEL_P $SEL_ID" >> "$DISABLED_FILE"
+        echo "Disabled."
+    fi
+    write_config
+    offer_restart
+}
+
+remove_api() {
+    select_key "Select API key to remove:" || return
+    local provider="$SEL_P" kid="$SEL_ID"
 
     local confirm
     read -rp "Remove this $(provider_label "$provider") key and all its models? [y/N]: " confirm
@@ -414,6 +490,8 @@ remove_api() {
     tmp="$(mktemp)"
     grep -v "^$provider $kid " "$PROVIDERS_FILE" > "$tmp" || true
     cat "$tmp" > "$PROVIDERS_FILE"
+    grep -vxF "$provider $kid" "$DISABLED_FILE" > "$tmp" 2>/dev/null || true
+    [[ ! -f "$DISABLED_FILE" ]] || cat "$tmp" > "$DISABLED_FILE"
     rm -f "$tmp"
     write_config
 
@@ -460,16 +538,20 @@ config_gateway() {
         echo
         echo "1. List APIs"
         echo "2. Add API"
-        echo "3. Remove API"
-        echo "4. Autostart on host boot (now: $(autostart_state))"
-        echo "5. Exit"
+        echo "3. Modify API"
+        echo "4. Enable/disable API"
+        echo "5. Remove API"
+        echo "6. Autostart on host boot (now: $(autostart_state))"
+        echo "7. Exit"
         read -rp "> " choice || return 0
         case "$choice" in
             1) list_apis ;;
             2) add_api ;;
-            3) remove_api ;;
-            4) toggle_autostart ;;
-            5) return 0 ;;
+            3) modify_api ;;
+            4) toggle_api ;;
+            5) remove_api ;;
+            6) toggle_autostart ;;
+            7) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done

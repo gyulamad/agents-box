@@ -402,10 +402,11 @@ config_sandbox() {
         echo "4. Set agent prompt (starts the agent)"
         echo "5. Set agent loop mode"
         echo "6. Set agent limits (steps, command timeout)"
-        echo "7. Monitor agent"
-        echo "8. Start / stop / pause / resume agent"
-        echo "9. Sandbox autostart on host boot (now: $(autostart_state))"
-        echo "10. Exit"
+        echo "7. Set agent plugins (inbox, datetime, ...)"
+        echo "8. Monitor agent"
+        echo "9. Start / stop / pause / resume agent"
+        echo "10. Sandbox autostart on host boot (now: $(autostart_state))"
+        echo "11. Exit"
         read -rp "> " choice || return 0
 
         case "$choice" in
@@ -415,10 +416,11 @@ config_sandbox() {
             4) set_agent_prompt ;;
             5) set_agent_loop ;;
             6) set_agent_limits ;;
-            7) pick_user && monitor_agent "$PICKED" || true ;;
-            8) control_agent ;;
-            9) toggle_autostart ;;
-            10) return 0 ;;
+            7) set_agent_plugins ;;
+            8) pick_user && monitor_agent "$PICKED" || true ;;
+            9) control_agent ;;
+            10) toggle_autostart ;;
+            11) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done
@@ -430,7 +432,7 @@ config_sandbox() {
 # systemd (agent@<user>); only the commands it executes run as the user.
 # Prompt, gateway key, logs and state are root-only, so the agent cannot
 # read or change them (unless it is given sudo).
-#   /etc/agents/<user>/{env,prompt.txt,loop}   /var/log/agents/<user>/log.jsonl
+#   /etc/agents/<user>/{env,prompt.txt,loop,plugins}   /var/log/agents/<user>/log.jsonl
 #   /var/lib/agents/<user>/{result.md,results.log,done,inbox,replies}
 
 AGENT_UNIT="$(cat <<'EOF'
@@ -730,6 +732,40 @@ set_agent_limits() {
     printf '%s\n' "$CMD_TIMEOUT" | agent_write "$user" cmd_timeout
     agent_restart "$user"
     echo "Agent '$user' restarted (steps: $MAX_STEPS, 0 = unlimited; command timeout: ${CMD_TIMEOUT}s)."
+}
+
+# Context plugins of an agent (live: agent.py re-reads the file on every step, no restart needed).
+# Lists/toggles them; the list comes from agent.py itself, which also adds missing plugins (self-heal).
+set_agent_plugins() {
+    pick_user || return 0
+    local user="$PICKED"
+    agent_exists "$user" || { echo "'$user' is not an agent. Use 'Set agent prompt' first."; return 0; }
+    "${LXC[@]}" file push "$SCRIPT_DIR/agent.py" "$NAME/opt/agent/agent.py" \
+        --create-dirs --uid 0 --gid 0 --mode 0755 >/dev/null || die "Could not update agent.py."
+    local lines names states descs name state desc n choice i
+    while true; do
+        mapfile -t lines < <(sbx sh -c 'set -a; . "/etc/agents/$1/env"; exec python3 /opt/agent/agent.py "$1" --plugins' _ "$user")
+        names=() states=() descs=()
+        for i in "${!lines[@]}"; do
+            IFS=$'\t' read -r name state desc <<< "${lines[$i]}"
+            names+=("$name") states+=("$state") descs+=("$desc")
+        done
+        echo
+        echo "Plugins of '$user' (their output is added to the end of the context on every step):"
+        for i in "${!names[@]}"; do
+            echo "$((i + 1)). ${names[$i]} [${states[$i]}] - ${descs[$i]}"
+        done
+        echo "0. Back"
+        read -rp "Toggle number: " choice || return 0
+        [[ "$choice" == "0" ]] && return 0
+        if ! [[ "$choice" =~ ^[0-9]+$ ]] || (( choice < 1 || choice > ${#names[@]} )); then
+            echo "Invalid choice."
+            continue
+        fi
+        n=$((choice - 1))
+        if [[ "${states[$n]}" == on ]]; then states[$n]=off; else states[$n]=on; fi
+        for i in "${!names[@]}"; do echo "${names[$i]} ${states[$i]}"; done | agent_write "$user" plugins
+    done
 }
 
 # Resume frozen processes and clear the pause marker (the marker lives in /run, so a reboot clears it).

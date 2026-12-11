@@ -7,6 +7,7 @@ directories; only the shell tool's commands are executed as <user>.
   /etc/agents/<user>/{env,prompt.txt,loop}   config (loop = seconds, 0 = run once)
   /etc/agents/<user>/{max_steps,cmd_timeout} optional limits (max_steps 0 = unlimited)
   /etc/agents/<user>/context_limit           optional history size limit in characters
+  /etc/agents/<user>/plugins                 context plugins, "<name> on|off" per line (self-healing)
   /var/log/agents/<user>/log.jsonl           full conversation log
   /var/lib/agents/<user>/{result.md,results.log,done,runs,notes.md}
   /var/lib/agents/<user>/{inbox/,replies/,chat.jsonl}  operator messages (sandbox.sh)
@@ -40,7 +41,6 @@ KEEP_RESULTS = 3        # newest tool results that are trimmed last
 STUB_CHARS = 200        # what is left of a trimmed result
 NOTES_LIMIT = 4000
 REPEAT_LIMIT = 3
-REMIND_EVERY = 2        # steps between reminders about an unanswered message
 CHAT_RETRY = 60         # seconds to wait if a message could not be answered
 CHAT_HISTORY = 5        # past exchanges shown in the system prompt
 
@@ -84,7 +84,9 @@ SYSTEM_SUFFIX = (
     "Memory: you forget everything between runs. Use remember to save short facts that a "
     "later run needs (progress, what failed, where things are); recall shows them.\n"
     "The operator may send you messages. Answer them with the reply_message tool; "
-    "plain text is not delivered."
+    "plain text is not delivered.\n"
+    "The last message of every request is live status from plugins (e.g. [inbox], [datetime]). "
+    "It always shows the current state and is not kept in the history."
 )
 
 BROWSER_ACTIONS = ["open", "snapshot", "click", "fill", "type", "press", "get_text",
@@ -777,18 +779,113 @@ def check_repeat(failures, name, args, result):
             "Change approach: check your assumptions, use different arguments or another tool.]")
 
 
+# ---------------------------------------------------------------- context plugins
+#
+# A context plugin adds text to the END of the context for every model request. The text
+# is rebuilt from the current state on each request and is never stored in the history, so
+# the model always sees the actual state (inbox, time, ...) and old output never piles up.
+#
+# To add a plugin: subclass Plugin, set name/description/default, implement render(),
+# and decorate the class with @plugin. It then shows up in each agent's "plugins" file
+# (new plugins are added to existing agents automatically, keeping their other choices).
+
+PLUGINS = {}
+
+
+def plugin(cls):
+    PLUGINS[cls.name] = cls()
+    return cls
+
+
+class Plugin:
+    name = ""           # id used in the config file
+    description = ""
+    default = True      # state for agents that do not have a choice for it yet
+    log = True          # log the output (only when it changes)
+
+    def render(self, ctx):
+        """Text for the end of the context, or "" for nothing. ctx: dict with run, chat, step, shown."""
+        return ""
+
+
+def plugin_states():
+    """{name: enabled} from the agent's plugins file; plugins it lacks get their default (self-heal)."""
+    states, lines = {}, []
+    for line in read(f"{CONF}/plugins", "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] in ("on", "off") and parts[0] in PLUGINS:
+            states[parts[0]] = parts[1] == "on"
+    for name, p in PLUGINS.items():
+        states.setdefault(name, p.default)
+        lines.append(f"{name} {'on' if states[name] else 'off'}")
+    text = "\n".join(lines) + "\n"
+    if read(f"{CONF}/plugins", "") != text:
+        try:
+            with open(f"{CONF}/plugins", "w") as f:
+                f.write(text)
+        except OSError:
+            pass
+    return states
+
+
+def plugin_enabled(name):
+    return plugin_states().get(name, False)
+
+
+def render_plugins(ctx):
+    """Joined output of the enabled plugins. A failing plugin is logged and skipped."""
+    parts = []
+    for name, on in plugin_states().items():
+        if not on:
+            continue
+        p = PLUGINS[name]
+        try:
+            text = (p.render(ctx) or "").strip()
+        except Exception as e:
+            log("error", f"plugin {name} failed: {e}", ctx["run"])
+            continue
+        if not text:
+            continue
+        if p.log and ctx["logged"].get(name) != text:
+            ctx["logged"][name] = text
+            log("plugin", f"[{name}]\n{text}", ctx["run"])
+        parts.append(text)
+    return "\n\n".join(parts)
+
+
+@plugin
+class InboxPlugin(Plugin):
+    name = "inbox"
+    description = "Queued operator messages, with a nudge to answer them (reply_message)"
+
+    def render(self, ctx):
+        ids = pending()
+        ctx["shown"].update(ids)
+        if not ids:
+            return ""
+        texts = "\n".join("- " + read(f"{STATE}/inbox/{i}").strip() for i in ids)
+        return (f"[inbox] Message(s) from the operator, waiting for your answer:\n{texts}\n"
+                "Answer with the reply_message tool. If a message asks for work, do it first.")
+
+
+@plugin
+class DateTimePlugin(Plugin):
+    name = "datetime"
+    description = "Current date and time (UTC)"
+    log = False
+
+    def render(self, ctx):
+        return "[datetime] Now: " + datetime.now(timezone.utc).strftime("%A %Y-%m-%d %H:%M:%S UTC")
+
+
 def pending():
-    """Ids of unanswered operator messages, oldest first."""
+    """Ids of unanswered operator messages, oldest first (none if the inbox plugin is off)."""
+    if not plugin_enabled("inbox"):
+        return []
     try:
         return sorted(x for x in os.listdir(f"{STATE}/inbox") if not x.startswith("."))
     except OSError:
         return []
-
-
-def message_prompt(ids):
-    texts = "\n".join("- " + read(f"{STATE}/inbox/{i}").strip() for i in ids)
-    return (f"Message(s) from the operator, waiting for your answer:\n{texts}\n"
-            "Answer with the reply_message tool. If a message asks for work, do it first.")
 
 
 def chat_history():
@@ -872,7 +969,7 @@ def run_once(run, chat=False):
             start += f"\nResult of your last run:\n{last[:1500]}"
     else:
         start = "Start the task now. Call finish when done."
-    shown, since_reminder = set(), 0
+    ctx = {"run": run, "chat": chat, "step": 0, "shown": set(), "logged": {}}
     context_limit = conf_int("context_limit", DEFAULT_CONTEXT_LIMIT, 4000)
     failures = {}
     messages = [{"role": "system", "content": system},
@@ -882,15 +979,11 @@ def run_once(run, chat=False):
     step = 0
     while not max_steps or step < max_steps:
         step += 1
-        ids = pending()
-        since_reminder += 1
-        if ids and (set(ids) - shown or since_reminder >= REMIND_EVERY):
-            reminder = message_prompt(ids)
-            messages.append({"role": "user", "content": reminder})
-            log("message", reminder, run)
-            shown, since_reminder = set(ids), 0
+        ctx["step"] = step
         messages = trim_history(messages, context_limit)
-        msg = llm(messages, run)
+        # Plugin output goes at the very end of this request only; it is not kept in messages.
+        extra = render_plugins(ctx)
+        msg = llm(messages + [{"role": "user", "content": extra}] if extra else messages, run)
         content = msg.get("content") or ""
         calls = msg.get("tool_calls") or []
         entry = {"role": "assistant", "content": content or None}
@@ -902,8 +995,7 @@ def run_once(run, chat=False):
 
         if not calls:
             if pending():
-                since_reminder = REMIND_EVERY   # remind about the message instead
-                continue
+                continue    # the inbox plugin shows the waiting message again
             nudge = "No tool call received. Continue with the shell tool, or call finish if the task is done."
             messages.append({"role": "user", "content": nudge})
             log("nudge", nudge, run)
@@ -923,7 +1015,7 @@ def run_once(run, chat=False):
                 result = "error: a message from the operator is waiting; call reply_message first"
                 log("nudge", result, run)
             elif name == "reply_message":
-                result = send_reply(args, shown, run)
+                result = send_reply(args, ctx["shown"], run)
             elif name == "shell":
                 cmd = str(args.get("cmd", ""))
                 log("tool_call", cmd, run)
@@ -994,7 +1086,12 @@ def save_result(run, status, summary):
 
 
 def main():
+    if len(sys.argv) > 2 and sys.argv[2] == "--plugins":   # for sandbox.sh: "name<TAB>on|off<TAB>description"
+        for name, on in plugin_states().items():
+            print(f"{name}\t{'on' if on else 'off'}\t{PLUGINS[name].description}")
+        return 0
     os.umask(0o077)
+    plugin_states()     # self-heal: add plugins this agent does not have a choice for yet
     os.makedirs(LOGD, mode=0o700, exist_ok=True)
     os.makedirs(STATE, mode=0o700, exist_ok=True)
     done = f"{STATE}/done"

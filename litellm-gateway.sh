@@ -147,7 +147,7 @@ write_config() {
     chmod 600 "$CONFIG_FILE"
 }
 
-# Print free, tool-calling-capable model IDs for a provider, one per line.
+# Print free, tool-calling-capable models for a provider, one per line: "<id><TAB><details>".
 # Key is read from $API_KEY. Agents need tool calls, so models without them are dropped:
 #   openrouter: uses the "tools" entry in supported_parameters (reliable)
 #   groq/gemini: the API has no capability flag, so non-tool model families are skipped by name
@@ -156,6 +156,16 @@ fetch_models() {
 import json, os, sys, urllib.request
 
 provider, key = sys.argv[1], os.environ["API_KEY"]
+
+def k(n):
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return None
+    return "%dk" % round(n / 1000) if n >= 1000 else str(n)
+
+def info(**kw):
+    return ", ".join(b if a == "name" else "%s %s" % (a, b) for a, b in kw.items() if b)
 
 def get(url, headers):
     headers["User-Agent"] = "agents-box/1.0"
@@ -168,16 +178,20 @@ try:
         # compound (server-side tools only, no local function calling).
         d = get("https://api.groq.com/openai/v1/models", {"Authorization": "Bearer " + key})
         skip = ("whisper", "tts", "guard", "orpheus", "compound")
-        ids = [m["id"] for m in d["data"]
-               if m.get("active", True) and not any(x in m["id"] for x in skip)]
+        ids = {m["id"]: info(ctx=k(m.get("context_window")), out=k(m.get("max_completion_tokens")),
+                             by=m.get("owned_by"))
+               for m in d["data"]
+               if m.get("active", True) and not any(x in m["id"] for x in skip)}
     elif provider == "gemini":
         d = get("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000",
                 {"x-goog-api-key": key})
-        ids = [m["name"].split("/", 1)[-1] for m in d.get("models", [])
-               if "generateContent" in m.get("supportedGenerationMethods", [])]
+        ids = {m["name"].split("/", 1)[-1]: info(name=m.get("displayName"), ctx=k(m.get("inputTokenLimit")),
+                                                 out=k(m.get("outputTokenLimit")))
+               for m in d.get("models", [])
+               if "generateContent" in m.get("supportedGenerationMethods", [])}
         # Gemma and media/embedding models do not support function calling.
         skip = ("gemma", "tts", "image", "audio", "embedding", "aqa", "imagen", "veo", "learnlm", "robotics")
-        ids = [i for i in ids if not any(x in i for x in skip)]
+        ids = {i: v for i, v in ids.items() if not any(x in i for x in skip)}
     elif provider == "openrouter":
         d = get("https://openrouter.ai/api/v1/models", {"Authorization": "Bearer " + key})
         def free(m):
@@ -188,16 +202,18 @@ try:
                 return float(p["prompt"]) == 0 and float(p["completion"]) == 0
             except (KeyError, ValueError, TypeError):
                 return False
-        ids = [m["id"] for m in d["data"]
+        ids = {m["id"]: info(name=m.get("name"), ctx=k(m.get("context_length")),
+                             out=k((m.get("top_provider") or {}).get("max_completion_tokens")))
+               for m in d["data"]
                if free(m) and "tools" in m.get("supported_parameters", [])
-               and "text" in m.get("architecture", {}).get("output_modalities", ["text"])]
+               and "text" in m.get("architecture", {}).get("output_modalities", ["text"])}
     else:
         sys.exit("Unknown provider")
 except Exception as e:
     sys.exit("Request failed: %s" % e)
 
-for i in sorted(set(ids)):
-    print(i)
+for i in sorted(ids):
+    print(i + "\t" + ids[i].replace("\t", " ").replace("\n", " "))
 PY
 }
 
@@ -299,12 +315,20 @@ add_api() {
         echo "No free models with tool-call support found."
         return
     fi
-    local models=()
-    mapfile -t models <<< "$models_out"
+    local models=() details=() line
+    while IFS= read -r line; do
+        [[ -n "$line" ]] || continue
+        models+=("${line%%$'\t'*}")
+        details+=("${line#*$'\t'}")
+    done <<< "$models_out"
 
     echo
     for i in "${!models[@]}"; do
-        echo "$((i + 1)). ${models[$i]}"
+        if [[ -n "${details[$i]}" && "${details[$i]}" != "${models[$i]}" ]]; then
+            echo "$((i + 1)). ${models[$i]}  (${details[$i]})"
+        else
+            echo "$((i + 1)). ${models[$i]}"
+        fi
     done
     echo "0. Cancel"
 

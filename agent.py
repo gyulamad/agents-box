@@ -7,6 +7,7 @@ directories; only the shell tool's commands are executed as <user>.
   /etc/agents/<user>/{env,prompt.txt,loop}   config (loop = seconds, 0 = run once)
   /etc/agents/<user>/{max_steps,cmd_timeout} optional limits (max_steps 0 = unlimited)
   /etc/agents/<user>/context_limit           optional history size limit in characters
+  /var/log/agents/<user>/stream.jsonl        live feed of the API stream (tokens, tool calls, results)
   /etc/agents/<user>/plugins                 context plugins, "<name> on|off" per line (self-healing)
   /var/log/agents/<user>/log.jsonl           full conversation log
   /var/lib/agents/<user>/{result.md,results.log,done,runs,notes.md}
@@ -42,6 +43,7 @@ STUB_CHARS = 200        # what is left of a trimmed result
 NOTES_LIMIT = 4000
 REPEAT_LIMIT = 3
 CHAT_RETRY = 60         # seconds to wait if a message could not be answered
+STREAM_LIMIT = 5_000_000  # stream.jsonl is emptied when it grows past this many bytes
 CHAT_HISTORY = 5        # past exchanges shown in the system prompt
 
 SYSTEM_SUFFIX = (
@@ -259,6 +261,23 @@ def log(event, content, run=None):
     rec = {"ts": now(), "run": run, "event": event, "content": content}
     with open(f"{LOGD}/log.jsonl", "a") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    emit(event, f"(system prompt, {len(content)} chars)" if event == "system" else content, run)
+
+
+def emit(event, content="", run=None, **extra):
+    """Append to stream.jsonl, the live feed for the stream monitor (log events plus API tokens)."""
+    path = f"{LOGD}/stream.jsonl"
+    try:
+        if event == "request" and os.path.getsize(path) > STREAM_LIMIT:
+            open(path, "w").close()
+    except OSError:
+        pass
+    try:
+        rec = {"ts": now(), "run": run, "event": event, "content": content, **extra}
+        with open(path, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass    # monitoring must never break the agent
 
 
 def conf_int(name, default, minimum):
@@ -337,21 +356,88 @@ CONTEXT_ERRORS = ("context_length", "context length", "context window", "maximum
                   "input token count")
 
 
+class StreamError(Exception):
+    """An error the gateway reported inside the event stream."""
+
+    def __init__(self, raw):
+        super().__init__(raw[:300])
+        self.raw = raw
+
+
+def read_stream(r, run):
+    """Read a streamed chat completion. Every delta goes to the stream feed as it arrives.
+    Returns the assembled message, like a non-streamed reply."""
+    if r.headers.get_content_type() == "application/json":   # gateway ignored stream=true
+        msg = json.load(r)["choices"][0]["message"]
+        emit("token", msg.get("content") or "", run)
+        emit("end", "non-streamed reply", run)
+        return msg
+    content, calls, finish = [], {}, ""
+    for raw in r:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            continue
+        if chunk.get("error"):
+            raise StreamError(json.dumps(chunk["error"], ensure_ascii=False))
+        for ch in chunk.get("choices") or []:
+            d = ch.get("delta") or {}
+            reasoning = d.get("reasoning_content") or d.get("reasoning")
+            if reasoning:
+                emit("reasoning", reasoning, run)
+            if d.get("content"):
+                content.append(d["content"])
+                emit("token", d["content"], run)
+            for tc in d.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                i = tc.get("index")
+                if i is None:   # provider without indexes: an id starts a new call
+                    i = len(calls) if (tc.get("id") or not calls) else max(calls)
+                if tc.get("id") and calls.get(i, {}).get("id") not in (None, "", tc["id"]):
+                    i = max(calls) + 1      # index reused for a new call
+                slot = calls.setdefault(i, {"id": "", "name": "", "args": []})
+                slot["id"] = slot["id"] or tc.get("id") or ""
+                slot["name"] = slot["name"] or fn.get("name") or ""
+                if fn.get("arguments"):
+                    slot["args"].append(fn["arguments"])
+                emit("tool_delta", fn.get("arguments") or "", run, index=i, name=fn.get("name") or "")
+            finish = ch.get("finish_reason") or finish
+    emit("end", finish, run)
+    msg = {"content": "".join(content) or None}
+    if calls:
+        msg["tool_calls"] = [{"id": c["id"] or f"call_{i}", "type": "function",
+                              "function": {"name": c["name"], "arguments": "".join(c["args"])}}
+                             for i, c in sorted(calls.items())]
+    return msg
+
+
 def llm(messages, run):
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + API_KEY}
     nudged = False
     for attempt in range(5):
-        body = json.dumps({"model": MODEL, "messages": messages,
+        body = json.dumps({"model": MODEL, "messages": messages, "stream": True,
                            "tools": TOOLS, "tool_choice": "auto"}).encode()
         try:
+            emit("request", f"attempt {attempt + 1}/5, {len(messages)} messages", run)
             req = urllib.request.Request(GATEWAY_URL + "/v1/chat/completions", body, headers)
             with urllib.request.urlopen(req, timeout=300) as r:
-                return json.load(r)["choices"][0]["message"]
-        except Exception as e:  # network, HTTP error, bad JSON
+                return read_stream(r, run)
+        except Exception as e:  # network, HTTP error, bad JSON, error inside the stream
             detail = ""
             bad_tool_call = False
             too_long = False
-            if isinstance(e, urllib.error.HTTPError):
+            if isinstance(e, StreamError):
+                raw = e.raw
+                detail = raw[:500]
+                bad_tool_call = "tool_use_failed" in raw or "parse tool call" in raw.lower()
+                too_long = any(x in raw.lower() for x in CONTEXT_ERRORS)
+            elif isinstance(e, urllib.error.HTTPError):
                 raw = e.read()[:2000].decode(errors="replace")
                 detail = raw[:500]
                 bad_tool_call = e.code == 400 and ("tool_use_failed" in raw or

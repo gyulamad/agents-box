@@ -404,9 +404,10 @@ config_sandbox() {
         echo "6. Set agent limits (steps, command timeout)"
         echo "7. Set agent plugins (inbox, datetime, ...)"
         echo "8. Monitor agent"
-        echo "9. Start / stop / pause / resume agent"
-        echo "10. Sandbox autostart on host boot (now: $(autostart_state))"
-        echo "11. Exit"
+        echo "9. Monitor agent live (token-by-token API stream)"
+        echo "10. Start / stop / pause / resume agent"
+        echo "11. Sandbox autostart on host boot (now: $(autostart_state))"
+        echo "12. Exit"
         read -rp "> " choice || return 0
 
         case "$choice" in
@@ -418,9 +419,10 @@ config_sandbox() {
             6) set_agent_limits ;;
             7) set_agent_plugins ;;
             8) pick_user && monitor_agent "$PICKED" || true ;;
-            9) control_agent ;;
-            10) toggle_autostart ;;
-            11) return 0 ;;
+            9) pick_user && stream_agent "$PICKED" || true ;;
+            10) control_agent ;;
+            11) toggle_autostart ;;
+            12) return 0 ;;
             *) echo "Invalid choice." ;;
         esac
     done
@@ -461,6 +463,55 @@ for line in sys.stdin:
         continue
     print("%s [run %s] %-11s %s" % (str(e.get("ts", ""))[11:19], e.get("run") or "-",
           e.get("event", ""), str(e.get("content", "")).rstrip()), flush=True)
+EOF
+)"
+
+# Live view of the API stream: tokens are printed as they arrive, tool calls while their
+# arguments stream in, tool results when the tool has run.
+STREAM_FORMATTER="$(cat <<'EOF'
+import sys, json
+cur = None      # what the unfinished output line is showing
+named = set()
+def out(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+def end():
+    global cur
+    if cur is not None:
+        out("\n")
+        cur = None
+for line in sys.stdin:
+    try:
+        e = json.loads(line)
+    except ValueError:
+        end()
+        out(line)
+        continue
+    ev, c = e.get("event", ""), str(e.get("content", ""))
+    head = "%s [run %s] " % (str(e.get("ts", ""))[11:19], e.get("run") or "-")
+    if ev in ("token", "reasoning"):
+        if cur != ev:
+            end()
+            out(head + ("%-11s " % ("assistant" if ev == "token" else "thinking")))
+            cur = ev
+        out(c)
+    elif ev == "tool_delta":
+        key = ("tool", e.get("index"))
+        if cur != key:
+            end()
+            out(head + "%-11s " % "tool_call")
+            cur = key
+        if e.get("name") and key not in named:
+            named.add(key)
+            out(e["name"] + " ")
+        out(c)
+    elif ev == "assistant":
+        continue    # already shown token by token
+    else:
+        end()
+        if ev == "request":
+            named.clear()
+        print(head + "%-11s %s" % (ev, c.rstrip()), flush=True)
 EOF
 )"
 
@@ -953,15 +1004,28 @@ monitor_agent() {
     trap - INT
 }
 
+# Like monitor_agent, but token by token (needs an agent started with this version of agent.py).
+stream_agent() {
+    local user="$1"
+    valid_user_name "$user" || die "Invalid username '$user'."
+    agent_exists "$user" || { echo "'$user' is not an agent."; return 0; }
+    echo "Streaming '$user'$(agent_info "$user") (Ctrl-C to stop)..."
+    trap : INT
+    sbx sh -c "touch '/var/log/agents/$user/stream.jsonl'; exec tail -n 30 -F '/var/log/agents/$user/stream.jsonl'" \
+        | python3 -u -c "$STREAM_FORMATTER" || true
+    trap - INT
+}
+
 logs_agent() {
     check_installation
     container_running || die "Sandbox '$NAME' is not running. Run: $0 start"
-    local user="${1:-}"
+    local user="${1:-}" mode="${2:-}"
+    if [[ "$user" == "--stream" ]]; then user="" mode="--stream"; fi
     if [[ -z "$user" ]]; then
         pick_user || return 0
         user="$PICKED"
     fi
-    monitor_agent "$user"
+    if [[ "$mode" == "--stream" ]]; then stream_agent "$user"; else monitor_agent "$user"; fi
 }
 
 # ---------------------------------------------------------------- port forwarding
@@ -1133,7 +1197,9 @@ Usage: $0 {install|config|start|stop|status|shell|logs|agent|forward|unforward|u
                    --chat = keep talking until /exit or Ctrl-C)
   forward [port]   Make the host's 127.0.0.1:<port> reachable inside the sandbox (no port = list)
   unforward <port> Remove a forwarded port
-  logs [user]      Live-monitor an agent's conversation (name = the user, not the sandbox)
+  logs [user] [--stream]
+                   Live-monitor an agent's conversation (name = the user, not the sandbox);
+                   --stream = token by token, as the API returns it, with tool calls and results
   uninstall        Delete the sandbox (and optionally LXD)
 
 The name can also be given with the SANDBOX_NAME environment variable.
@@ -1158,7 +1224,7 @@ case "$cmd" in
         ;;
     logs)
         resolve_name ""
-        logs_agent "${2:-}"
+        logs_agent "${2:-}" "${3:-}"
         ;;
     agent)
         resolve_name ""
